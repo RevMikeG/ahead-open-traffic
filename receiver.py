@@ -1,0 +1,137 @@
+"""Private NTIS push inbox. No public incident publication."""
+import argparse
+import base64
+import gzip
+import hashlib
+import hmac
+import io
+import os
+import sqlite3
+import time
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler
+from xml.etree.ElementTree import ParseError
+from providers.datex2 import xml_root, local
+from server import BoundedServer
+
+LIMIT = 8 * 1024 * 1024
+MAX_BYTES = 256 * 1024 * 1024
+RETENTION = 7 * 86400
+PATH = '/ingest/national-highways'
+SOAP = {'http://schemas.xmlsoap.org/soap/envelope/', 'http://www.w3.org/2003/05/soap-envelope'}
+
+def validate(raw):
+    # Decode first so UTF-16 cannot bypass declaration checks.
+    text = raw.decode('utf-8-sig')
+    root = xml_root(text.encode('utf-8'))
+    if local(root.tag) == 'Envelope':
+        ns = root.tag.split('}')[0].lstrip('{')
+        if ns not in SOAP:
+            raise ValueError('Unsupported SOAP envelope')
+        body = root.find('{' + ns + '}Body')
+        if body is None:
+            raise ValueError('Missing SOAP body')
+        root = body
+    if not any(local(e.tag) == 'd2LogicalModel' for e in root.iter()):
+        raise ValueError('Missing DATEX II model')
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA synchronous=FULL')
+    db.execute('CREATE TABLE IF NOT EXISTS inbox (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, payload BLOB NOT NULL)')
+    return db
+
+def store(path, raw, now=None):
+    now = int(time.time()) if now is None else now
+    digest = hashlib.sha256(raw).hexdigest()
+    packed = gzip.compress(raw, mtime=0)
+    db = connect(path)
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM inbox WHERE received < ?', (now - RETENTION,))
+            if db.execute('SELECT 1 FROM inbox WHERE digest=?', (digest,)).fetchone():
+                return False
+            size = db.execute('SELECT COALESCE(SUM(length(payload)),0) FROM inbox').fetchone()[0]
+            if size + len(packed) > MAX_BYTES:
+                raise OSError('Inbox capacity reached')
+            db.execute('INSERT INTO inbox VALUES (?,?,?)', (digest, now, packed))
+        return True
+    finally:
+        db.close()
+
+def handler(path, username, password):
+    expected = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
+    class Receiver(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, status):
+            self.send_response(status)
+            if status == 401:
+                self.send_header('WWW-Authenticate', 'Basic realm="NTIS"')
+            self.send_header('Content-Length', '0')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+
+        def do_POST(self):
+            if self.path != PATH:
+                return self.respond(404)
+            if not hmac.compare_digest(self.headers.get('Authorization', '').encode(), expected.encode()):
+                return self.respond(401)
+            if self.headers.get('Transfer-Encoding'):
+                return self.respond(411)
+            try:
+                n = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                return self.respond(400)
+            if n <= 0:
+                return self.respond(411)
+            if n > LIMIT:
+                return self.respond(413)
+            try:
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    return self.respond(400)
+                encoding = self.headers.get('Content-Encoding', '').lower().strip()
+                if encoding == 'gzip':
+                    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                        raw = stream.read(LIMIT + 1)
+                elif encoding not in ('', 'identity'):
+                    return self.respond(415)
+                if len(raw) > LIMIT:
+                    return self.respond(413)
+                validate(raw)
+            except (ValueError, UnicodeError, ParseError, OSError, EOFError):
+                return self.respond(400)
+            try:
+                store(path, raw)
+            except (sqlite3.Error, OSError):
+                return self.respond(503)
+            return self.respond(200)
+    return Receiver
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--port', type=int, default=8767)
+    p.add_argument('--data', default='data/ntis')
+    args = p.parse_args()
+    username = os.environ.get('NTIS_USERNAME', 'national-highways')
+    password = os.environ.get('NTIS_PASSWORD', '')
+    if len(password) < 24:
+        p.error('Set NTIS_PASSWORD to a random secret of at least 24 characters')
+    os.umask(0o077)
+    directory = Path(args.data)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / 'inbox.sqlite3'
+    db = connect(path)
+    db.close()
+    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password)) as server:
+        print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
+        server.serve_forever()
+
+if __name__ == '__main__':
+    main()
