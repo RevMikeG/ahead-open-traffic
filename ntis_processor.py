@@ -12,6 +12,7 @@ from pathlib import Path
 from providers.datex2 import xml_root, local
 from ntis_resolve import ReferenceResolver
 import ntis_vms
+import ntis_fused
 
 XSI = '{http://www.w3.org/2001/XMLSchema-instance}type'
 ATTRIBUTION = 'Powered by National Highways’ Transport Data Feeds'
@@ -258,11 +259,15 @@ def main():
             vc,ve=ntis_vms.catchup(db,args.data/'inbox.sqlite3')
             n=snapshot(db,args.data/'GB.private.json',resolver=resolver)
             vs=ntis_vms.snapshot(db,args.data/'GB.signals.private.json',resolver)
+            fc,fe=ntis_fused.catchup(db,args.data/'inbox.sqlite3')
+            fs=ntis_fused.snapshot(db,args.data/'GB.fused.private.json',resolver)
+            if fc:
+                logging.info('NTIS fused processed %d payloads, %d errors, %d fresh directional links',fc,fe,fs)
             if vc:
                 logging.info('NTIS VMS processed %d payloads, %d errors, %d fresh located signals',vc,ve,vs)
             if count:
                 logging.info('NTIS processed %d payloads, %d errors, %d private active incidents',count,errors,n)
-            if count==200 or vc==200:
+            if count==200 or vc==200 or fc==50:
                 continue
             if args.once:
                 break
