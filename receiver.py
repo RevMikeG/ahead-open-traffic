@@ -13,7 +13,9 @@ import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
 from xml.etree.ElementTree import ParseError
-from providers.datex2 import xml_root, local
+from providers.datex2 import xml_root, local, typ, value
+from datetime import datetime
+from ntis_monitor import Monitor, KINDS
 from server import BoundedServer
 
 LIMIT = 8 * 1024 * 1024
@@ -37,6 +39,19 @@ def validate(raw):
         root = body
     if not any(local(e.tag) == 'd2LogicalModel' for e in root.iter()):
         raise ValueError('Missing DATEX II model')
+    pubs = [e for e in root.iter() if local(e.tag) == 'payloadPublication']
+    kind = typ(pubs[0]) if len(pubs) == 1 else 'unidentified'
+    publication = None
+    if len(pubs) == 1:
+        try:
+            dt = datetime.fromisoformat((value(pubs[0], 'publicationTime') or '').replace('Z', '+00:00'))
+            if dt.tzinfo is not None:
+                ts = dt.timestamp()
+                if 0 <= ts <= time.time() + 120:
+                    publication = ts
+        except (ValueError, OverflowError, OSError):
+            pass
+    return (kind if kind in KINDS else 'unidentified'), publication
 
 def connect(path):
     db = sqlite3.connect(path, timeout=10)
@@ -66,13 +81,15 @@ def store(path, raw, now=None):
     finally:
         db.close()
 
-def handler(path, username, password):
+def handler(path, username, password, monitor=None):
     expected = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
     class Receiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def respond(self, status):
+        def respond(self, status, kind='unidentified', stored=None, publication=None):
+            if monitor is not None:
+                monitor.record(status, kind, stored, publication)
             self.send_response(status)
             if status == 401:
                 self.send_header('WWW-Authenticate', 'Basic realm="NTIS"')
@@ -109,15 +126,15 @@ def handler(path, username, password):
                     return self.respond(415)
                 if len(raw) > LIMIT:
                     return self.respond(413)
-                validate(raw)
+                kind, publication = validate(raw)
             except (ValueError, UnicodeError, ParseError, OSError, EOFError):
                 return self.respond(400)
             try:
-                store(path, raw)
+                stored = store(path, raw)
             except (sqlite3.Error, OSError) as exc:
                 logging.warning('NTIS storage unavailable: %s', type(exc).__name__ if isinstance(exc, sqlite3.Error) else str(exc))
                 return self.respond(503)
-            return self.respond(200)
+            return self.respond(200, kind, stored, publication)
     return Receiver
 
 def main():
@@ -135,10 +152,15 @@ def main():
     path = directory / 'inbox.sqlite3'
     db = connect(path)
     db.close()
-    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password)) as server:
+    monitor = Monitor(directory / 'receiver.health.private.json')
+    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor)) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
-        server.serve_forever()
+        monitor.start()
+        try:
+            server.serve_forever()
+        finally:
+            monitor.close()
 
 if __name__ == '__main__':
     main()
