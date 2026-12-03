@@ -29,3 +29,7 @@ Run `python3 collector.py --once --country NL`. Current traffic feed: https://op
 ## France
 
 Run `python3 collector.py --once --country FR`. Source: https://tipi.bison-fute.gouv.fr/bison-fute-ouvert/publicationsDIR/Evenementiel-DIR/grt/RRN/content.xml (hourly aggregate). Source publication timestamp is exposed and snapshots older than 75 minutes are rejected. Incremental real-time ingestion remains future work. Licence Ouverte 2.0. Coverage is the non-concession national road network only. The current adapter accepts explicit point locations; unresolved linear or coded locations are omitted. Live compatibility still requires validation. No credentials needed for the published open dataset.
+
+## Germany (private evaluation only)
+
+Run `python3 collector.py --once --country DE`. The pilot queries A1, A2, A3, A7 and A9 only, using 15 sequential requests with a one-second pause. Germany is excluded from default collection. Do not publish DE snapshots: no explicit reuse licence or acceptable request frequency has yet been established. The API documentation is at https://github.com/bundesAPI/autobahn-api. Point locations are not road-matched. Vehicle-specific restrictions are omitted. Nationwide coverage needs a suitable bulk feed or provider agreement.

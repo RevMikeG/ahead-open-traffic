@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import time
-from providers import finland, netherlands, france
+from providers import finland, netherlands, france, germany
 
-PROVIDERS = {'FI': finland, 'NL': netherlands, 'FR': france}
+PROVIDERS = {'FI': finland, 'NL': netherlands, 'FR': france, 'DE': germany}
+DEFAULT_PROVIDERS = ('FI', 'NL', 'FR')
 
 TTL = 900
 
@@ -30,7 +31,7 @@ def publish(directory, country, incidents, now, source_time=None, source_expiry=
 
 def cycle(directory, countries=None):
     success = True
-    for country in countries or PROVIDERS:
+    for country in countries or DEFAULT_PROVIDERS:
         now = datetime.now(timezone.utc)
         try:
             provider = PROVIDERS[country]
