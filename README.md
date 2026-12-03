@@ -37,3 +37,7 @@ Germany now uses on-demand motorway queries instead of nationwide polling. Run `
 ## National Highways NTIS receiver (local test)
 
 Run `receiver.py` with NTIS_USERNAME and NTIS_PASSWORD in the environment. It binds 127.0.0.1:8767, accepts authenticated POSTs at /ingest/national-highways, checks UTF-8 XML and DATEX II envelopes, and durably stores deduplicated gzip payloads in data/ntis/inbox.sqlite3 before responding HTTP 200. Retains up to seven days on subsequent ingestion, with a 256 MiB compressed payload cap; monitor disk usage. No public read endpoint. Do not expose until local authentication checks pass and NTIS confirms HTTPS, Basic authentication, payload sizes and HTTP response requirements. Event lifecycle and network-model decoding are not implemented. Credentials and raw data must never be committed.
+
+## Read-only snapshot API
+
+Run `python3 public_feed.py --country FI --country FR` for local validation on port 8768. Enable NL separately only after dataset-specific redistribution terms are confirmed. Only explicitly enabled FI/NL/FR country paths `/v1/countries/FI.json` etc. are served; expired snapshots return 503. Never proxy the raw data directory, NTIS inbox or German evaluation service. Use a separate HTTPS hostname or path route for this read-only API. Run the collector continuously to keep snapshots fresh. Source attribution and licence metadata remain in each incident.
