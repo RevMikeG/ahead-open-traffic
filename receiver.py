@@ -7,6 +7,8 @@ import hmac
 import io
 import os
 import sqlite3
+import shutil
+import logging
 import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
@@ -15,7 +17,8 @@ from providers.datex2 import xml_root, local
 from server import BoundedServer
 
 LIMIT = 8 * 1024 * 1024
-MAX_BYTES = 256 * 1024 * 1024
+MAX_BYTES = 10 * 1024**3
+MIN_FREE_BYTES = 30 * 1024**3
 RETENTION = 7 * 86400
 PATH = '/ingest/national-highways'
 SOAP = {'http://schemas.xmlsoap.org/soap/envelope/', 'http://www.w3.org/2003/05/soap-envelope'}
@@ -54,6 +57,8 @@ def store(path, raw, now=None):
             if db.execute('SELECT 1 FROM inbox WHERE digest=?', (digest,)).fetchone():
                 return False
             size = db.execute('SELECT COALESCE(SUM(length(payload)),0) FROM inbox').fetchone()[0]
+            if shutil.disk_usage(Path(path).parent).free < MIN_FREE_BYTES + len(packed) + 1024**2:
+                raise OSError('Minimum free disk space safeguard reached')
             if size + len(packed) > MAX_BYTES:
                 raise OSError('Inbox capacity reached')
             db.execute('INSERT INTO inbox VALUES (?,?,?)', (digest, now, packed))
@@ -109,7 +114,8 @@ def handler(path, username, password):
                 return self.respond(400)
             try:
                 store(path, raw)
-            except (sqlite3.Error, OSError):
+            except (sqlite3.Error, OSError) as exc:
+                logging.warning('NTIS storage unavailable: %s', type(exc).__name__ if isinstance(exc, sqlite3.Error) else str(exc))
                 return self.respond(503)
             return self.respond(200)
     return Receiver
@@ -130,6 +136,7 @@ def main():
     db = connect(path)
     db.close()
     with BoundedServer(('127.0.0.1', args.port), handler(path, username, password)) as server:
+        print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
         server.serve_forever()
 
