@@ -1,0 +1,115 @@
+"""Private VMS state; only observed advisorySpeed semantics are enabled."""
+import gzip
+import json
+import math
+import os
+import time
+from datetime import datetime, timezone
+from xml.etree.ElementTree import ParseError
+from providers.datex2 import xml_root, local, typ, value
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS vms_processed(digest TEXT PRIMARY KEY, error TEXT);
+CREATE TABLE IF NOT EXISTS signals(
+ table_id TEXT NOT NULL, version TEXT NOT NULL, unit_id TEXT NOT NULL,
+ signal_index TEXT NOT NULL, publication REAL NOT NULL, received INTEGER NOT NULL,
+ data TEXT NOT NULL, PRIMARY KEY(table_id,version,unit_id,signal_index));
+"""
+MAX_AGE = 180
+
+def stamp(s):
+    d=datetime.fromisoformat(s.replace('Z','+00:00'))
+    if d.tzinfo is None: raise ValueError('Missing timezone')
+    return d.timestamp()
+
+def children(e,n):
+    return [x for x in e if local(x.tag)==n]
+
+def first(e,n):
+    return next(iter(children(e,n)),None)
+
+def process(db,raw,received):
+    root=xml_root(raw)
+    for p in root.iter():
+        if local(p.tag)!='payloadPublication' or typ(p)!='VmsPublication': continue
+        published=stamp(value(p,'publicationTime') or '')
+        if published>received+120: raise ValueError('Future publication')
+        for unit in children(p,'vmsUnit'):
+            table=first(unit,'vmsUnitTableReference')
+            ref=first(unit,'vmsUnitReference')
+            if table is None or ref is None: continue
+            table_id=table.get('id','')
+            version=table.get('version','')
+            ident=ref.get('id','').lower()
+            if table_id not in ('NTIS_Matrix_Units','NTIS_VMS_Units') or not version or not ident or ref.get('version')!=version: continue
+            for outer in children(unit,'vms'):
+                idx=outer.get('vmsIndex')
+                inner=first(outer,'vms')
+                if idx is None or inner is None: continue
+                working=value(inner,'vmsWorking') in ('true','1')
+                pictograms=[]
+                for pic in inner.iter():
+                    if local(pic.tag)!='vmsPictogram' or first(pic,'pictogramDescription') is None: continue
+                    desc=value(pic,'pictogramDescription') or ''
+                    speed=None
+                    try:
+                        kph=float(value(pic,'speedAttribute') or '')
+                        mph=kph/1.609344
+                        rounded=round(mph)
+                        if math.isfinite(mph) and 5<=rounded<=70 and abs(mph-rounded)<0.1: speed=rounded
+                    except (ValueError,OverflowError): pass
+                    pictograms.append({'description':desc,'code':value(pic,'pictogramCode'),
+                        'speed_mph':speed,'advisory_mph':speed if desc=='advisorySpeed' else None})
+                data={'working':working,'pictograms':pictograms,
+                      'state':'unavailable' if not working else ('reported' if pictograms else 'no_pictogram_reported')}
+                db.execute("""INSERT INTO signals VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(table_id,version,unit_id,signal_index) DO UPDATE SET
+                   publication=excluded.publication,received=excluded.received,data=excluded.data
+                   WHERE excluded.publication>signals.publication OR
+                   (excluded.publication=signals.publication AND excluded.data=signals.data)""",
+                   (table_id,version,ident,idx,published,received,json.dumps(data)))
+
+def catchup(db,inbox,batch=200):
+    db.executescript(SCHEMA)
+    db.execute('ATTACH DATABASE ? AS vms_raw',(inbox.resolve().as_uri()+'?mode=ro',))
+    try:
+        rows=db.execute("""SELECT i.digest,i.received,i.payload FROM vms_raw.inbox i
+           JOIN processed_payloads p ON p.digest=i.digest
+           WHERE p.kind='VmsPublication' AND NOT EXISTS
+           (SELECT 1 FROM vms_processed v WHERE v.digest=i.digest)
+           ORDER BY i.received,i.digest LIMIT ?""",(batch,)).fetchall()
+    finally:
+        db.execute('DETACH DATABASE vms_raw')
+    errors=0
+    for digest,received,packed in rows:
+        try:
+            with db:
+                process(db,gzip.decompress(packed),received)
+                db.execute('INSERT INTO vms_processed VALUES (?,NULL)',(digest,))
+        except (ValueError,TypeError,OverflowError,OSError,EOFError,ParseError) as exc:
+            with db:
+                db.execute('INSERT INTO vms_processed VALUES (?,?)',(digest,type(exc).__name__))
+            errors+=1
+    return len(rows),errors
+
+def snapshot(db,path,resolver,now=None):
+    now=time.time() if now is None else now
+    items=[]
+    for table,version,ident,idx,published,raw in db.execute(
+        'SELECT table_id,version,unit_id,signal_index,publication,data FROM signals WHERE publication>=? AND publication<=?',
+        (now-MAX_AGE,now)):
+        data=json.loads(raw)
+        if not data['working'] or not data['pictograms']: continue
+        asset=resolver.lookup(version,table,ident)
+        if not asset or asset['lat'] is None or asset['lon'] is None: continue
+        link=resolver.lookup(asset['link_version'] or version,'NTIS_Network_Links',asset['link_id'] or '')
+        items.append({'unit_id':ident,'index':idx,'model_version':version,
+            'name':asset['name'],'coordinates':[asset['lon'],asset['lat']],
+            'road':link['road'] if link else None,'source_direction':link['direction'] if link else None,
+            'directionVerified':False,'publication':published,'expires_at':published+MAX_AGE,
+            'pictograms':data['pictograms'],'redistribution_allowed':False})
+    tmp=path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'private':True,'generated_at':now,'expires_at':now+60,'signals':items,
+        'attribution':'Powered by National Highways’ Transport Data Feeds'},allow_nan=False))
+    os.replace(tmp,path)
+    return len(items)
