@@ -33,7 +33,7 @@ def load_snapshot(directory, country, now):
         raise ValueError('Restricted snapshot')
     return raw
 
-def handler(directory, enabled, credentials=None, enable_uk=False):
+def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunnel=False):
     class Feed(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -48,7 +48,7 @@ def handler(directory, enabled, credentials=None, enable_uk=False):
             if parsed.path in private_feed.ROUTES or parsed.path==private_feed.HEALTH:
                 if not enable_uk:
                     return self.send_error(404)
-                if not private_feed.authorised(self.headers,credentials):
+                if not trusted_tunnel and not private_feed.authorised(self.headers,credentials):
                     return self.send_error(403)
                 try:
                     params=parse_qs(parsed.query,strict_parsing=True,max_num_fields=1)
@@ -68,7 +68,7 @@ def handler(directory, enabled, credentials=None, enable_uk=False):
                 except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
                     return self.send_error(503,'Snapshot unavailable')
                 return self.reply(raw)
-            if credentials and not private_feed.authorised(self.headers,credentials):
+            if credentials and not trusted_tunnel and not private_feed.authorised(self.headers,credentials):
                 return self.send_error(403)
             country = next((c for c in enabled if self.path == '/v1/countries/' + c + '.json'), None)
             if country is None:
@@ -102,13 +102,15 @@ def main():
     p.add_argument('--port', type=int, default=8768)
     p.add_argument('--country', choices=COUNTRIES, action='append', required=True)
     p.add_argument('--enable-private-uk',action='store_true',help='Owner-only evaluation; verify subscriber terms first')
+    p.add_argument('--trusted-access-tunnel',action='store_true',help='Trust local cloudflared JWT validation; all external routes must enforce the owner Access policy')
     args = p.parse_args()
     cid=os.environ.get('AHEAD_ACCESS_ID','')
     secret=os.environ.get('AHEAD_ACCESS_PASSWORD','')
     if bool(cid)!=bool(secret): p.error('Set both AHEAD_ACCESS_ID and AHEAD_ACCESS_PASSWORD')
     credentials=(cid,secret) if cid and secret else None
-    if args.enable_private_uk and not credentials: p.error('Private UK requires origin credentials')
-    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk)) as http:
+    if args.trusted_access_tunnel and credentials: p.error('Select one authentication mode')
+    if args.enable_private_uk and not (credentials or args.trusted_access_tunnel): p.error('Private UK requires authentication configuration')
+    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk,args.trusted_access_tunnel)) as http:
         http.serve_forever()
 
 if __name__ == '__main__':

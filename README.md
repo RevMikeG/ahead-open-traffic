@@ -45,3 +45,7 @@ Run `python3 public_feed.py --country FI --country FR` for local validation on p
 ## Private UK event processor
 
 Run `python3 -u ntis_processor.py --once` to catch up with the private inbox. `--once` drains pending batches; omit it for continuous processing. Writes `data/ntis/live.sqlite3` and `data/ntis/GB.private.json` only. Non-event payloads are classified but not decoded. Unsupported schedules and unresolved or ambiguous points are excluded. Raw descriptions are not included in the snapshot. Record versions and cancellation tombstones are retained; no inference of cancellation from an omitted record. This is experimental and does not resolve network direction or validate full NTIS lifecycle semantics. The public API must not expose UK snapshots.
+
+## Owner-only tunnel deployment
+
+The API binds only to loopback. `--trusted-access-tunnel` delegates remote authentication to local cloudflared with Protect with Access enabled, the correct application audience, and a service-token-only policy on every route to port 8768. Do not expose the port on the LAN or add any alternative ingress. Local processes are trusted in this mode; the flag does not independently validate JWTs. Keep `/ingest/national-highways` separate. Do not set AHEAD_ACCESS_ID or AHEAD_ACCESS_PASSWORD in this mode. UK endpoints remain disabled unless `--enable-private-uk` is explicitly added after verifying subscriber permissions. UK data is not navigation-authoritative. Verify unauthenticated external access is denied after configuration changes.
