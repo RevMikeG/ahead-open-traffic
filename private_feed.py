@@ -121,6 +121,27 @@ def incident_metadata(item):
     result={'network_references':clean,
             'reference_counts':{'total':len(clean),'source_direction_confirmed':sum(r['source_direction_confirmed'] for r in clean),
                                 'unresolved':sum(r['status']=='unresolved' for r in clean)}}
+    # Private incident freshness diagnostics.
+    for key in ('source_updated_at','source_published_at'):
+        value=item.get(key)
+        if isinstance(value,str):
+            try:
+                timestamp=epoch(value)
+                if timestamp>0:
+                    result[key]=datetime.fromtimestamp(
+                        timestamp,timezone.utc
+                    ).isoformat()
+            except (ValueError,TypeError,OverflowError,OSError):
+                pass
+
+    version=item.get('record_version')
+    if type(version) is int and version>=0:
+        result['record_version']=version
+
+    status=item.get('validity_status')
+    if status in ('active','definedByValidityTimeSpec','suspended'):
+        result['validity_status']=status
+
     for key in ('lanes_restricted','lanes_operational'):
         value=lane_count(item.get(key))
         if value is not None: result[key]=value

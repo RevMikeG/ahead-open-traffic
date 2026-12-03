@@ -230,7 +230,7 @@ def snapshot(db,path,now=None,resolver=None):
     items=[]
     if resolver:
         resolver.lookup.cache_clear()
-    for sid,rid,publication,raw in db.execute('SELECT situation_id,id,publication,data FROM situation_records WHERE cancelled=0'):
+    for sid,rid,version,version_time,publication,raw in db.execute('SELECT situation_id,id,version,version_time,publication,data FROM situation_records WHERE cancelled=0'):
         d=json.loads(raw)
         if not active(d,now):
             continue
@@ -245,6 +245,10 @@ def snapshot(db,path,now=None,resolver=None):
         items.append({'network_references':resolved,'id':'ntis:'+sid+':'+rid,'country':'GB','source':'ntis',
             'type':d['type'],'severity':d['severity'],'geometry':{'type':'Point','coordinates':points[0]},
             'start':iso(d['start']),'end':iso(d['end']),'locations':d['locations'],
+            'source_updated_at':iso(version_time),
+            'source_published_at':iso(publication),
+            'record_version':version,
+            'validity_status':d['validity_status'],
             'lanes_restricted':d.get('lanes_restricted'),'lanes_operational':d.get('lanes_operational'),
             'directionVerified':False,'attribution':ATTRIBUTION,'redistribution_allowed':False})
     doc={'schema_version':1,'country':'GB','generated_at':iso(now),'expires_at':iso(now+120),

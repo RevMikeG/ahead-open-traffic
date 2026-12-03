@@ -1,5 +1,6 @@
 """Loopback-only experimental service. No public redistribution enabled."""
 import argparse
+import logging
 import gzip
 import hashlib
 import json
@@ -73,8 +74,9 @@ def make_handler(cache, enable_de):
 
 class BoundedServer(ThreadingHTTPServer):
     daemon_threads = True
-    def __init__(self, *args):
-        self.slots = BoundedSemaphore(8)
+    def __init__(self, *args, workers=8, backlog=5):
+        self.request_queue_size = backlog
+        self.slots = BoundedSemaphore(workers)
         super().__init__(*args)
     def get_request(self):
         sock, address = super().get_request()
@@ -82,6 +84,9 @@ class BoundedServer(ThreadingHTTPServer):
         return sock, address
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
+            logging.warning(
+                "HTTP connection rejected: worker capacity reached"
+            )
             self.shutdown_request(request)
             return
         try:

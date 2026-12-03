@@ -97,23 +97,103 @@ def connect(path):
     db.execute('CREATE TABLE IF NOT EXISTS inbox (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, payload BLOB NOT NULL)')
     return db
 
+
+def initialise_inbox(db):
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('''
+            CREATE INDEX IF NOT EXISTS inbox_received_idx
+            ON inbox(received)
+        ''')
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS inbox_stats (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                total_bytes INTEGER NOT NULL
+            )
+        ''')
+        db.execute('''
+            INSERT OR REPLACE INTO inbox_stats
+            SELECT 1, COALESCE(SUM(length(payload)),0)
+            FROM inbox
+        ''')
+        db.execute('''
+            CREATE TRIGGER IF NOT EXISTS inbox_stats_insert
+            AFTER INSERT ON inbox
+            BEGIN
+                UPDATE inbox_stats
+                SET total_bytes =
+                    total_bytes + length(NEW.payload)
+                WHERE id=1;
+            END
+        ''')
+        db.execute('''
+            CREATE TRIGGER IF NOT EXISTS inbox_stats_delete
+            AFTER DELETE ON inbox
+            BEGIN
+                UPDATE inbox_stats
+                SET total_bytes =
+                    total_bytes - length(OLD.payload)
+                WHERE id=1;
+            END
+        ''')
+        db.execute('''
+            CREATE TRIGGER IF NOT EXISTS inbox_stats_update
+            AFTER UPDATE OF payload ON inbox
+            BEGIN
+                UPDATE inbox_stats
+                SET total_bytes = total_bytes
+                    - length(OLD.payload)
+                    + length(NEW.payload)
+                WHERE id=1;
+            END
+        ''')
+
+
 def store(path, raw, now=None):
     now = int(time.time()) if now is None else now
+    started = time.monotonic()
     digest = hashlib.sha256(raw).hexdigest()
     packed = gzip.compress(raw, mtime=0)
+    compressed = time.monotonic()
     db = connect(path)
+    connected = time.monotonic()
     try:
         with db:
             db.execute('BEGIN IMMEDIATE')
+            locked = time.monotonic()
             db.execute('DELETE FROM inbox WHERE received < ?', (now - RETENTION,))
             if db.execute('SELECT 1 FROM inbox WHERE digest=?', (digest,)).fetchone():
                 return False
-            size = db.execute('SELECT COALESCE(SUM(length(payload)),0) FROM inbox').fetchone()[0]
+            stats = db.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='inbox_stats'"
+            ).fetchone()
+            if stats:
+                size = db.execute(
+                    'SELECT total_bytes FROM inbox_stats WHERE id=1'
+                ).fetchone()[0]
+            else:
+                size = db.execute(
+                    'SELECT COALESCE(SUM(length(payload)),0) FROM inbox'
+                ).fetchone()[0]
             if shutil.disk_usage(Path(path).parent).free < MIN_FREE_BYTES + len(packed) + 1024**2:
                 raise OSError('Minimum free disk space safeguard reached')
             if size + len(packed) > MAX_BYTES:
                 raise OSError('Inbox capacity reached')
             db.execute('INSERT INTO inbox VALUES (?,?,?)', (digest, now, packed))
+        finished = time.monotonic()
+        if finished - started > 0.5:
+            logging.info(
+                'NTIS slow storage: raw=%d packed=%d '
+                'compress_ms=%.1f connect_ms=%.1f '
+                'lock_ms=%.1f transaction_ms=%.1f total_ms=%.1f',
+                len(raw), len(packed),
+                (compressed-started)*1000,
+                (connected-compressed)*1000,
+                (locked-connected)*1000,
+                (finished-locked)*1000,
+                (finished-started)*1000
+            )
         return True
     finally:
         db.close()
@@ -143,7 +223,23 @@ def handler(path, username, password, monitor=None):
             if body:
                 self.wfile.write(body)
 
+        def do_GET(self):
+            status = 200 if self.path == PATH else 404
+
+            self.send_response(status)
+            self.send_header('Content-Length', '0')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+
+            logging.info(
+                'NTIS GET connection test: HTTP %d',
+                status
+            )
+
         def do_POST(self):
+            self.request_started = time.monotonic()
             if self.path != PATH:
                 return self.respond(404)
             if not hmac.compare_digest(self.headers.get('Authorization', '').encode(), expected.encode()):
@@ -241,6 +337,7 @@ def handler(path, username, password, monitor=None):
                                 raw = prefix
                 if len(raw) > LIMIT:
                     raise Oversize('decoded')
+                self.body_received = time.monotonic()
                 return self.store_validated(raw)
             except Oversize as exc:
                 logging.warning('NTIS oversized payload: stage=%s limit=%d', str(exc), LIMIT)
@@ -259,6 +356,18 @@ def handler(path, username, password, monitor=None):
                 kind, publication, full_refresh = inspect_publication(raw)
             except (ValueError, UnicodeError, ParseError, OSError, EOFError):
                 return self.respond(400)
+            validated = time.monotonic()
+            read_time = validated - getattr(
+                self, 'request_started', validated
+            )
+            if read_time > 1:
+                logging.info(
+                    'NTIS slow ingestion: kind=%s bytes=%d '
+                    'receive_ms=%.1f validate_ms=%.1f',
+                    kind, len(raw),
+                    (self.body_received-self.request_started)*1000,
+                    (validated-self.body_received)*1000
+                )
             if kind == 'keepalive':
                 return self.respond(200, kind)
             try:
@@ -270,6 +379,10 @@ def handler(path, username, password, monitor=None):
     return Receiver
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(levelname)s:%(name)s:%(message)s'
+    )
     p = argparse.ArgumentParser()
     p.add_argument('--port', type=int, default=8767)
     p.add_argument('--data', default='data/ntis')
@@ -283,9 +396,11 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'inbox.sqlite3'
     db = connect(path)
+    initialise_inbox(db)
     db.close()
     monitor = Monitor(directory / 'receiver.health.private.json')
-    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor)) as server:
+    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor),
+                       workers=32, backlog=256) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
         print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large-body slot; small gzip concurrent', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
