@@ -1,6 +1,6 @@
 # Ahead Open Traffic — experimental 0.1
 
-Independent public road incident collector. This prototype fetches Finland's Digitraffic v2 traffic announcements and roadworks, plus an experimental Netherlands NDW DATEX II adapter. All other countries are candidates. No commercial API keys required. No public HTTP server is exposed yet. DATEX II coordinate-only parsing is experimental; TMC/OpenLR and linear locations require further work.
+Independent public road incident collector. This prototype fetches Finland's Digitraffic v2 traffic announcements and roadworks, plus experimental Netherlands NDW and France Bison Futé DATEX II adapters. All other countries are candidates. No commercial API keys required. No public HTTP server is exposed yet. DATEX II coordinate-only parsing is experimental; TMC/OpenLR and linear locations require further work.
 
 ## Local validation
 
@@ -25,3 +25,7 @@ Fintraffic / Digitraffic, CC BY 4.0, normalised by Ahead. https://www.digitraffi
 ## Netherlands
 
 Run `python3 collector.py --once --country NL`. Current traffic feed: https://opendata.ndw.nu/actueel_beeld.xml.gz. Default open data terms: https://docs.ndw.nu/algemeen/data-gebruiksvoorwaarden/. The parser skips unresolved locations, recurring schedules and unsupported types. Live payload compatibility and dataset-specific terms need confirmation before public distribution. No map matching or route warnings yet.
+
+## France
+
+Run `python3 collector.py --once --country FR`. Source: https://transport.data.gouv.fr/resources/79173 (real-time events, not the hourly aggregation). Licence Ouverte 2.0. Coverage is the non-concession national road network only. The current adapter accepts explicit point locations; unresolved linear or coded locations are omitted. Live compatibility still requires validation. No credentials needed for the published open dataset.

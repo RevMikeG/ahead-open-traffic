@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import time
-from providers import finland, netherlands
+from providers import finland, netherlands, france
 
-PROVIDERS = {'FI': finland, 'NL': netherlands}
+PROVIDERS = {'FI': finland, 'NL': netherlands, 'FR': france}
 
 TTL = 900
 
