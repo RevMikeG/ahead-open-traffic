@@ -11,6 +11,7 @@ import shutil
 import logging
 import time
 from pathlib import Path
+from threading import BoundedSemaphore
 from http.server import BaseHTTPRequestHandler
 from xml.etree.ElementTree import ParseError
 from providers.datex2 import xml_root, local, typ, value
@@ -18,7 +19,8 @@ from datetime import datetime
 from ntis_monitor import Monitor, KINDS
 from server import BoundedServer
 
-LIMIT = 8 * 1024 * 1024
+SMALL_LIMIT = 8 * 1024 * 1024
+LIMIT = 64 * 1024 * 1024
 MAX_BYTES = 10 * 1024**3
 MIN_FREE_BYTES = 30 * 1024**3
 RETENTION = 7 * 86400
@@ -83,6 +85,8 @@ def store(path, raw, now=None):
 
 def handler(path, username, password, monitor=None):
     expected = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
+    # Reserve one slot before reading any potentially large compressed body.
+    large_slot = BoundedSemaphore(1)
     class Receiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -113,18 +117,35 @@ def handler(path, username, password, monitor=None):
             if n <= 0:
                 return self.respond(411)
             if n > LIMIT:
+                logging.warning('NTIS oversized payload: stage=wire declared_bytes=%d limit=%d', n, LIMIT)
                 return self.respond(413)
+            encoding = self.headers.get('Content-Encoding', '').lower().strip()
+            if encoding not in ('', 'identity', 'gzip'):
+                return self.respond(415)
+            # All gzip requests may expand beyond SMALL_LIMIT. Serialize those
+            # with large identity requests, including validation and storage.
+            large = n > SMALL_LIMIT or encoding == 'gzip'
+            if large and not large_slot.acquire(blocking=False):
+                logging.info('NTIS large/compressed request deferred: declared_bytes=%d', n)
+                return self.respond(503)
+            try:
+                return self.receive_payload(n, encoding)
+            finally:
+                if large:
+                    large_slot.release()
+
+        def receive_payload(self, n, encoding):
             try:
                 raw = self.rfile.read(n)
                 if len(raw) != n:
                     return self.respond(400)
-                encoding = self.headers.get('Content-Encoding', '').lower().strip()
                 if encoding == 'gzip':
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                         raw = stream.read(LIMIT + 1)
                 elif encoding not in ('', 'identity'):
                     return self.respond(415)
                 if len(raw) > LIMIT:
+                    logging.warning('NTIS oversized payload: stage=decoded declared_bytes=%d decoded_at_least=%d limit=%d', n, len(raw), LIMIT)
                     return self.respond(413)
                 kind, publication = validate(raw)
             except (ValueError, UnicodeError, ParseError, OSError, EOFError):
@@ -155,6 +176,7 @@ def main():
     monitor = Monitor(directory / 'receiver.health.private.json')
     with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor)) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
+        print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large/compressed slot', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
         monitor.start()
         try:

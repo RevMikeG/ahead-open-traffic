@@ -4,7 +4,12 @@ from collections import namedtuple
 import tempfile
 from pathlib import Path
 import sqlite3
-from receiver import validate, store
+from receiver import validate, store, handler
+import gzip
+import base64
+import http.client
+from threading import Thread
+from server import BoundedServer
 
 XML = b'<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><d2LogicalModel xmlns="http://datex2.eu/schema/2/2_0"/></soap:Body></soap:Envelope>'
 
@@ -60,3 +65,30 @@ class ReceiverTests(unittest.TestCase):
             path = Path(d)/'inbox.sqlite3'
             store(path, XML, now=100)
             self.assertTrue(store(path, XML, now=100+8*86400))
+
+    def test_wire_and_decoded_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'inbox.sqlite3'
+            with patch('receiver.LIMIT', 512), patch('receiver.SMALL_LIMIT', 128):
+                with BoundedServer(('127.0.0.1',0),handler(path,'test','secret')) as server:
+                    worker=Thread(target=server.serve_forever,daemon=True)
+                    worker.start()
+                    def post(body, encoding='identity'):
+                        conn=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=5)
+                        try:
+                            conn.request('POST','/ingest/national-highways',body,{
+                                'Authorization':'Basic '+base64.b64encode(b'test:secret').decode(),
+                                'Content-Encoding':encoding})
+                            response=conn.getresponse()
+                            response.read()
+                            return response.status
+                        finally:
+                            conn.close()
+                    try:
+                        self.assertEqual(post(b'x'*513),413)
+                        self.assertEqual(post(gzip.compress(XML+b' '*600),'gzip'),413)
+                        self.assertEqual(post(gzip.compress(XML),'gzip'),200)
+                        self.assertEqual(post(XML+b' '),200)
+                    finally:
+                        server.shutdown()
+                        worker.join()

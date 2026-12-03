@@ -83,7 +83,7 @@ def catchup(db,inbox,batch=50):
     db.executescript(SCHEMA)
     db.execute('ATTACH DATABASE ? AS fused_raw',(inbox.resolve().as_uri()+'?mode=ro',))
     try:
-        rows=db.execute("""SELECT i.digest,i.received,i.payload FROM fused_raw.inbox i
+        rows=db.execute("""SELECT i.digest,i.received FROM fused_raw.inbox i
           JOIN processed_payloads p ON p.digest=i.digest
           WHERE p.kind='ElaboratedDataPublication' AND NOT EXISTS
           (SELECT 1 FROM fused_processed f WHERE f.digest=i.digest)
@@ -91,7 +91,15 @@ def catchup(db,inbox,batch=50):
     finally:
         db.execute('DETACH DATABASE fused_raw')
     errors=0
-    for digest,received,packed in rows:
+    for digest,received in rows:
+        # Fetch one compressed body, closing the read-only connection before
+        # parsing/writing. Retention may have removed a queued digest.
+        with __import__('contextlib').closing(sqlite3.connect(inbox.resolve().as_uri()+'?mode=ro',uri=True,timeout=15)) as source:
+            row=source.execute('SELECT payload FROM inbox WHERE digest=?',(digest,)).fetchone()
+        if row is None:
+            continue
+        packed=row[0]
+        del row
         try:
             with db:
                 feed=process(db,gzip.decompress(packed),received)
@@ -100,6 +108,8 @@ def catchup(db,inbox,batch=50):
             with db:
                 db.execute('INSERT INTO fused_processed VALUES (?,?,NULL)',(digest,type(exc).__name__))
             errors+=1
+        finally:
+            del packed
     return len(rows),errors
 
 def snapshot(db,path,resolver,now=None):

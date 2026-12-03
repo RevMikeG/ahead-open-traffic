@@ -180,14 +180,22 @@ def catchup(db,inbox,batch=200):
     # Attach read-only inbox; never retain a read transaction while parsing.
     db.execute('ATTACH DATABASE ? AS raw',(inbox.resolve().as_uri()+'?mode=ro',))
     try:
-        rows=db.execute("""SELECT i.digest,i.received,i.payload FROM raw.inbox i
+        rows=db.execute("""SELECT i.digest,i.received FROM raw.inbox i
             WHERE NOT EXISTS(SELECT 1 FROM processed_payloads p WHERE p.digest=i.digest)
             AND NOT EXISTS(SELECT 1 FROM processing_errors e WHERE e.digest=i.digest)
             ORDER BY i.received,i.digest LIMIT ?""",(batch,)).fetchall()
     finally:
         db.execute('DETACH DATABASE raw')
     errors=0
-    for digest,received,packed in rows:
+    for digest,received in rows:
+        # Fetch one compressed body, closing the read-only connection before
+        # parsing/writing. Retention may have removed a queued digest.
+        with __import__('contextlib').closing(sqlite3.connect(inbox.resolve().as_uri()+'?mode=ro',uri=True,timeout=15)) as source:
+            row=source.execute('SELECT payload FROM inbox WHERE digest=?',(digest,)).fetchone()
+        if row is None:
+            continue
+        packed=row[0]
+        del row
         try:
             with db:
                 kind=process(db,digest,received,gzip.decompress(packed))
@@ -203,6 +211,8 @@ def catchup(db,inbox,batch=200):
             with db:
                 db.execute('INSERT OR IGNORE INTO processing_errors VALUES (?,?)',(digest,'ParseError'))
             errors+=1
+        finally:
+            del packed
     return len(rows),errors
 
 def active(data,now):
