@@ -1,6 +1,7 @@
 """Fintraffic Digitraffic v2 adapter; transformed data CC BY 4.0."""
 from datetime import datetime, timezone
 import json
+import gzip
 from urllib.request import Request, urlopen
 import math
 
@@ -56,14 +57,26 @@ def normalise(payload, kind, now):
         out.append({'id': 'FI:digitraffic:' + str(p['situationId']), 'country': 'FI', 'source': 'digitraffic', 'type': kind, 'severity': None, 'geometry': g, 'road_ref': str(road) if road is not None else None, 'road_name': primary.get('roadName'), 'direction': None, 'start': start.isoformat(), 'end': end.isoformat() if end else None, 'title': a.get('title') or '', 'description': a.get('comment') or '', 'language': a.get('language'), 'attribution': ATTRIBUTION, 'license': 'CC-BY-4.0', 'license_url': 'https://creativecommons.org/licenses/by/4.0/'})
     return out
 
+def read_payload(response):
+    limit = 32 * 1024 * 1024
+    encoding = response.headers.get('Content-Encoding', '').strip().lower()
+    if encoding == 'gzip':
+        with gzip.GzipFile(fileobj=response) as stream:
+            raw = stream.read(limit + 1)
+    elif encoding in ('', 'identity'):
+        raw = response.read(limit + 1)
+    else:
+        raise ValueError('Unsupported content encoding: ' + encoding)
+    if len(raw) > limit:
+        raise ValueError('Provider response too large')
+    return raw
+
 def fetch(now):
     result = {}
     for endpoint, kind in [('traffic-announcements','incident'), ('roadworks','roadworks')]:
-        req = Request(BASE + endpoint, headers={'Digitraffic-User': 'AheadOpenTraffic/0.1', 'User-Agent': 'AheadOpenTraffic/0.1', 'Accept': 'application/json'})
+        req = Request(BASE + endpoint, headers={'Digitraffic-User': 'AheadOpenTraffic/0.1', 'User-Agent': 'AheadOpenTraffic/0.1', 'Accept': 'application/json, application/geo+json', 'Accept-Encoding': 'gzip'})
         with urlopen(req, timeout=45) as response:
-            raw = response.read(32 * 1024 * 1024 + 1)
-        if len(raw) > 32 * 1024 * 1024:
-            raise ValueError('Provider response too large')
+            raw = read_payload(response)
         for item in normalise(json.loads(raw), kind, now):
             result[item['id']] = item
     return sorted(result.values(), key=lambda i: i['id'])

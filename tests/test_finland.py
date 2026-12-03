@@ -3,7 +3,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json, gzip
-from providers.finland import normalise
+from providers.finland import normalise, read_payload
+from io import BytesIO
 from collector import publish
 
 NOW = datetime(2026,12,3,8,tzinfo=timezone.utc)
@@ -29,3 +30,13 @@ class Tests(unittest.TestCase):
         with TemporaryDirectory() as d:
             p=Path(d);publish(p,'FI',[],NOW)
             self.assertEqual(json.loads(gzip.decompress((p/'FI.json.gz').read_bytes())),json.loads((p/'FI.json').read_bytes()))
+
+    def test_gzip_response(self):
+        class Response(BytesIO):
+            headers = {'Content-Encoding': 'gzip'}
+        self.assertEqual(read_payload(Response(gzip.compress(b'{"features":[]}'))), b'{"features":[]}')
+
+    def test_uncompressed_response(self):
+        class Response(BytesIO):
+            headers = {}
+        self.assertEqual(read_payload(Response(b'{}')), b'{}')
