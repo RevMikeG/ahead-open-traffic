@@ -1,5 +1,6 @@
 """Private VMS last-observed state with conservative freshness and direction gates."""
 import gzip
+import sqlite3
 import json
 import math
 import os
@@ -28,6 +29,27 @@ def children(e,n):
 def first(e,n):
     return next(iter(children(e,n)),None)
 
+def message_details(inner):
+    messages=[]
+    for outer in children(inner,'vmsMessage'):
+        msg=first(outer,'vmsMessage')
+        if msg is None: continue
+        pages=[]
+        for page in children(msg,'textPage'):
+            lines=[]
+            for element in page.iter():
+                if local(element.tag)!='vmsTextLine' or element.get('lineIndex') is None:
+                    continue
+                text=' '.join((x.text or '').strip() for x in element.iter()
+                              if len(x)==0 and local(x.tag)=='vmsTextLine').strip()
+                if text: lines.append({'index':element.get('lineIndex'),'text':text[:256]})
+            if lines: pages.append({'index':page.get('pageNumber'),'lines':lines[:32]})
+        messages.append({'index':outer.get('messageIndex'),'pages':pages[:16],
+                         'type':value(msg,'vmsMessageInformationType'),
+                         'time_last_set':value(msg,'timeLastSet'),
+                         'dual_signing':value(msg,'isDualSigning') in ('true','1')})
+    return messages[:32]
+
 def process(db,raw,received):
     root=xml_root(raw)
     for p in root.iter():
@@ -48,6 +70,7 @@ def process(db,raw,received):
                 if idx is None or inner is None: continue
                 working=value(inner,'vmsWorking') in ('true','1')
                 pictograms=[]
+                messages=message_details(inner)
                 for pic in inner.iter():
                     if local(pic.tag)!='vmsPictogram' or first(pic,'pictogramDescription') is None: continue
                     desc=value(pic,'pictogramDescription') or ''
@@ -58,9 +81,12 @@ def process(db,raw,received):
                         rounded=round(mph)
                         if math.isfinite(mph) and 5<=rounded<=70 and abs(mph-rounded)<0.1: speed=rounded
                     except (ValueError,OverflowError): pass
-                    pictograms.append({'description':desc,'code':value(pic,'pictogramCode'),
+                    code=value(pic,'pictogramCode') or value(pic,'additionalPictogramDescription')
+                    if speed is not None and code and code.isdecimal() and int(code)!=speed:
+                        speed=None
+                    pictograms.append({'description':desc,'code':code,
                         'speed_mph':speed,'advisory_mph':speed if desc=='advisorySpeed' else None})
-                data={'working':working,'pictograms':pictograms,
+                data={'working':working,'pictograms':pictograms,'messages':messages,
                       'state':'unavailable' if not working else ('reported' if pictograms else 'no_pictogram_reported')}
                 db.execute("""INSERT INTO signals VALUES (?,?,?,?,?,?,?)
                    ON CONFLICT(table_id,version,unit_id,signal_index) DO UPDATE SET
@@ -111,7 +137,7 @@ def classify(data):
         return result
     pics=data.get('pictograms',[])
     if not pics:
-        result['state']='unknown'
+        result['state']='reported' if any(m.get('pages') for m in data.get('messages',[])) else 'unknown'
         return result
     descriptions={p.get('description') for p in pics}
     if descriptions == {'blankVoid'}:

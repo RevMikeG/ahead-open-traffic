@@ -115,6 +115,7 @@ def parse_record(r):
               'Accident':'accident','AbnormalTraffic':'congestion',
               'Obstruction':'hazard','GeneralObstruction':'hazard','VehicleObstruction':'hazard',
               'EnvironmentalObstruction':'hazard','PoorEnvironmentConditions':'hazard',
+              'AnimalPresenceObstruction':'hazard','PoliceIncident':'incident','PublicEvent':'incident',
               'RoadOrCarriagewayOrLaneManagement':'lane_restriction'}.get(kind,'incident')
     if val(r,'roadOrCarriagewayOrLaneManagementType') in ('roadClosed','carriagewayClosed'):
         category='closure'
@@ -165,7 +166,9 @@ def process(db, digest, received, raw):
                     (excluded.version=situation_records.version AND
                     (excluded.cancelled>situation_records.cancelled OR
                     (excluded.cancelled=situation_records.cancelled AND
-                    excluded.version_time>situation_records.version_time)))""",
+                    (excluded.version_time>situation_records.version_time OR
+                    (excluded.version_time=situation_records.version_time AND
+                     excluded.publication>situation_records.publication AND excluded.data=situation_records.data)))) )""",
                     (sid,rid,rv,rt,publication,int(cancelled),json.dumps(data,allow_nan=False)))
     return 'SituationPublication'
 

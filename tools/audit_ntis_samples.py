@@ -78,6 +78,22 @@ def audit(archive):
                         ref=vms.first(unit,'vmsUnitReference')
                         if table is not None and ref is not None and table.get('version')!=ref.get('version'):
                             notes.append('reference versions differ; withheld')
+                    if count:
+                        import json
+                        for (data,) in db.execute('SELECT data FROM signals'):
+                            state=json.loads(data)
+                            notes.append('message pages='+str(sum(len(m['pages']) for m in state.get('messages',[]))))
+                    if any('reference versions differ' in note for note in notes):
+                        for unit in (x for x in root.iter() if local(x.tag)=='vmsUnit'):
+                            table=vms.first(unit,'vmsUnitTableReference')
+                            ref=vms.first(unit,'vmsUnitReference')
+                            if table is not None and ref is not None:
+                                ref.set('version',table.get('version',''))
+                        with db:
+                            vms.process(db,ET.tostring(root),received)
+                        import json
+                        states=[vms.classify(json.loads(r[0])) for r in db.execute('SELECT data FROM signals')]
+                        notes.append('synthetic reference-only states='+str(states))
                 elif kind == 'ElaboratedDataPublication':
                     with db:
                         result=fused.process(db,raw,received)

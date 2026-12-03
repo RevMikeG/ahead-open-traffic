@@ -1,5 +1,6 @@
 """Private NTIS fused measurements, independent replay checkpoint."""
 import gzip
+import sqlite3
 import json
 import math
 import os
