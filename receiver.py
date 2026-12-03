@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler
 from xml.etree.ElementTree import ParseError
 from providers.datex2 import xml_root, local, typ, value
 from datetime import datetime
+import re
+import zlib
 from ntis_monitor import Monitor, KINDS
 from server import BoundedServer
 
@@ -27,7 +29,27 @@ RETENTION = 7 * 86400
 PATH = '/ingest/national-highways'
 SOAP = {'http://schemas.xmlsoap.org/soap/envelope/', 'http://www.w3.org/2003/05/soap-envelope'}
 
+# Successful SOAP acknowledgement; errors never acknowledge a publication.
+ACK = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+       b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+       b'xmlns:d="http://datex2.eu/schema/2/2_3"><s:Body>'
+       b'<d:d2LogicalModel modelBaseVersion="2"><d:exchange>'
+       b'<d:supplierIdentification><d:country>gb</d:country>'
+       b'<d:nationalIdentifier>NTIS</d:nationalIdentifier>'
+       b'</d:supplierIdentification></d:exchange></d:d2LogicalModel>'
+       b'</s:Body></s:Envelope>')
+
+class Oversize(ValueError):
+    pass
+
+class Busy(ValueError):
+    pass
+
 def validate(raw):
+    kind, publication, _ = inspect_publication(raw)
+    return kind, publication
+
+def inspect_publication(raw):
     # Decode first so UTF-16 cannot bypass declaration checks.
     text = raw.decode('utf-8-sig')
     root = xml_root(text.encode('utf-8'))
@@ -43,6 +65,10 @@ def validate(raw):
         raise ValueError('Missing DATEX II model')
     pubs = [e for e in root.iter() if local(e.tag) == 'payloadPublication']
     kind = typ(pubs[0]) if len(pubs) == 1 else 'unidentified'
+    if not pubs and value(root, 'nationalIdentifier') == 'NTIS' and value(root, 'country') == 'gb':
+        kind = 'keepalive'
+    feed = value(pubs[0], 'feedType') if len(pubs) == 1 else None
+    full_refresh = bool(kind in ('SituationPublication', 'VmsPublication') and feed and feed.strip().lower().endswith('full refresh'))
     publication = None
     if len(pubs) == 1:
         try:
@@ -53,7 +79,7 @@ def validate(raw):
                     publication = ts
         except (ValueError, OverflowError, OSError):
             pass
-    return (kind if kind in KINDS else 'unidentified'), publication
+    return (kind if kind in KINDS else 'unidentified'), publication, full_refresh
 
 def connect(path):
     db = sqlite3.connect(path, timeout=10)
@@ -91,47 +117,108 @@ def handler(path, username, password, monitor=None):
         def log_message(self, *args):
             pass
 
-        def respond(self, status, kind='unidentified', stored=None, publication=None):
+        def respond(self, status, kind='unidentified', stored=None, publication=None, full_refresh=False):
             if monitor is not None:
-                monitor.record(status, kind, stored, publication)
+                monitor.record(status, kind, stored, publication, full_refresh)
             self.send_response(status)
             if status == 401:
                 self.send_header('WWW-Authenticate', 'Basic realm="NTIS"')
-            self.send_header('Content-Length', '0')
+            body = ACK if status == 200 else b''
+            if body:
+                self.send_header('Content-Type', 'application/soap+xml; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Connection', 'close')
             self.end_headers()
             self.close_connection = True
+            if body:
+                self.wfile.write(body)
 
         def do_POST(self):
             if self.path != PATH:
                 return self.respond(404)
             if not hmac.compare_digest(self.headers.get('Authorization', '').encode(), expected.encode()):
                 return self.respond(401)
-            if self.headers.get('Transfer-Encoding'):
-                return self.respond(411)
-            try:
-                n = int(self.headers.get('Content-Length', '0'))
-            except ValueError:
+            transfers = self.headers.get_all('Transfer-Encoding') or []
+            lengths = self.headers.get_all('Content-Length') or []
+            chunked = len(transfers) == 1 and transfers[0].strip().lower() == 'chunked'
+            if transfers and (not chunked or lengths):
                 return self.respond(400)
-            if n <= 0:
-                return self.respond(411)
-            if n > LIMIT:
-                logging.warning('NTIS oversized payload: stage=wire declared_bytes=%d limit=%d', n, LIMIT)
-                return self.respond(413)
+            n = None
+            if not chunked:
+                if not lengths:
+                    return self.respond(411)
+                if len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,12}', lengths[0].strip()):
+                    return self.respond(400)
+                n = int(lengths[0])
+                if n <= 0:
+                    return self.respond(411)
+                if n > LIMIT:
+                    logging.warning('NTIS oversized payload: stage=wire declared_bytes=%d limit=%d', n, LIMIT)
+                    return self.respond(413)
             encoding = self.headers.get('Content-Encoding', '').lower().strip()
             if encoding not in ('', 'identity', 'gzip'):
                 return self.respond(415)
-            # Small gzip messages may run concurrently. Read a bounded decoded
-            # prefix before deciding whether to reserve the large-body slot.
-            large = n > SMALL_LIMIT
-            if large and not large_slot.acquire(timeout=10):
-                logging.warning('NTIS large slot timeout: stage=wire declared_bytes=%d', n)
-                return self.respond(503)
+            large = False
+            def reserve():
+                nonlocal large
+                if not large:
+                    if not large_slot.acquire(timeout=10):
+                        raise Busy('Large body slot unavailable')
+                    large = True
+            # Bound wire bytes, decoded bytes, framing overhead and elapsed
+            # read time. Small chunked and gzip bodies remain concurrent.
+            deadline = time.monotonic() + 60
+            def read_exact(size):
+                out = bytearray()
+                while len(out) < size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    self.connection.settimeout(min(15, remaining))
+                    part = self.rfile.read1(min(size-len(out), 65536))
+                    if not part:
+                        raise ValueError('Truncated body')
+                    out.extend(part)
+                return bytes(out)
+            def line():
+                out = bytearray()
+                while len(out) < 8192:
+                    out.extend(read_exact(1))
+                    if out.endswith(b'\r\n'):
+                        return bytes(out[:-2])
+                raise ValueError('Chunk line too long')
             try:
-                raw = self.rfile.read(n)
-                if len(raw) != n:
-                    return self.respond(400)
+                if chunked:
+                    data = bytearray()
+                    for _ in range(65536):
+                        token = line().split(b';', 1)[0]
+                        if not re.fullmatch(rb'[0-9a-fA-F]{1,16}', token):
+                            raise ValueError('Invalid chunk size')
+                        size = int(token,16)
+                        if size == 0:
+                            # Consume bounded trailers; ignore their contents.
+                            for _ in range(64):
+                                if not line():
+                                    break
+                            else:
+                                raise ValueError('Too many trailers')
+                            break
+                        if len(data)+size > LIMIT:
+                            raise Oversize('wire')
+                        if len(data)+size > SMALL_LIMIT:
+                            reserve()
+                        data.extend(read_exact(size))
+                        if read_exact(2) != b'\r\n':
+                            raise ValueError('Invalid chunk terminator')
+                    else:
+                        raise ValueError('Too many chunks')
+                    raw = bytes(data)
+                    del data
+                else:
+                    if n > SMALL_LIMIT:
+                        reserve()
+                    raw = read_exact(n)
                 if encoding == 'gzip':
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                         if large:
@@ -139,18 +226,20 @@ def handler(path, username, password, monitor=None):
                         else:
                             prefix = stream.read(SMALL_LIMIT + 1)
                             if len(prefix) > SMALL_LIMIT:
-                                if not large_slot.acquire(timeout=10):
-                                    logging.warning('NTIS large slot timeout: stage=decoded declared_bytes=%d', n)
-                                    return self.respond(503)
-                                large = True
+                                reserve()
                                 raw = prefix + stream.read(LIMIT + 1 - len(prefix))
                             else:
                                 raw = prefix
                 if len(raw) > LIMIT:
-                    logging.warning('NTIS oversized payload: stage=decoded declared_bytes=%d decoded_at_least=%d limit=%d', n, len(raw), LIMIT)
-                    return self.respond(413)
+                    raise Oversize('decoded')
                 return self.store_validated(raw)
-            except (ValueError, UnicodeError, ParseError, OSError, EOFError):
+            except Oversize as exc:
+                logging.warning('NTIS oversized payload: stage=%s limit=%d', str(exc), LIMIT)
+                return self.respond(413)
+            except Busy:
+                logging.warning('NTIS large slot timeout')
+                return self.respond(503)
+            except (ValueError, UnicodeError, ParseError, OSError, EOFError, zlib.error):
                 return self.respond(400)
             finally:
                 if large:
@@ -158,15 +247,17 @@ def handler(path, username, password, monitor=None):
 
         def store_validated(self, raw):
             try:
-                kind, publication = validate(raw)
+                kind, publication, full_refresh = inspect_publication(raw)
             except (ValueError, UnicodeError, ParseError, OSError, EOFError):
                 return self.respond(400)
+            if kind == 'keepalive':
+                return self.respond(200, kind)
             try:
                 stored = store(path, raw)
             except (sqlite3.Error, OSError) as exc:
                 logging.warning('NTIS storage unavailable: %s', type(exc).__name__ if isinstance(exc, sqlite3.Error) else str(exc))
                 return self.respond(503)
-            return self.respond(200, kind, stored, publication)
+            return self.respond(200, kind, stored, publication, full_refresh)
     return Receiver
 
 def main():

@@ -7,7 +7,7 @@ import time
 from collections import Counter
 
 KINDS = frozenset(("SituationPublication", "VmsPublication", "ElaboratedDataPublication",
-    "PredefinedLocationsPublication", "MeasurementSiteTablePublication", "VmsTablePublication"))
+    "keepalive", "MeasuredDataPublication", "PredefinedLocationsPublication", "MeasurementSiteTablePublication", "VmsTablePublication"))
 
 class Monitor:
     def __init__(self, path):
@@ -19,7 +19,7 @@ class Monitor:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
 
-    def record(self, status, kind="unidentified", stored=None, publication=None):
+    def record(self, status, kind="unidentified", stored=None, publication=None, full_refresh=False):
         if kind not in KINDS:
             kind = "unidentified"
         now = int(time.time())
@@ -28,7 +28,11 @@ class Monitor:
             if status == 200:
                 f = self.feeds.setdefault(kind, {"accepted":0,"new":0,"duplicate":0})
                 f["accepted"] += 1
-                f["new" if stored else "duplicate"] += 1
+                if stored is not None:
+                    f["new" if stored else "duplicate"] += 1
+                if full_refresh:
+                    f["full_refresh"] = f.get("full_refresh", 0) + 1
+                    f["last_full_refresh_receipt"] = now
                 f["last_receipt"] = now
                 if stored:
                     f["last_new_receipt"] = now

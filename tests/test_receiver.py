@@ -92,3 +92,52 @@ class ReceiverTests(unittest.TestCase):
                     finally:
                         server.shutdown()
                         worker.join()
+
+    def test_chunked_gzip_ack_and_keepalive(self):
+        from xml.etree import ElementTree as ET
+        from ntis_monitor import Monitor
+        keepalive = (b'<d2LogicalModel><exchange><supplierIdentification>'
+                     b'<country>gb</country><nationalIdentifier>NTIS</nationalIdentifier>'
+                     b'</supplierIdentification></exchange></d2LogicalModel>')
+        event = (b'<d2LogicalModel xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                 b'<payloadPublication xsi:type="SituationPublication">'
+                 b'<feedType>Event Data - Full Refresh</feedType>'
+                 b'</payloadPublication></d2LogicalModel>')
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'inbox.sqlite3'
+            monitor=Monitor(Path(d)/'health.json')
+            with BoundedServer(('127.0.0.1',0),handler(path,'test','secret',monitor)) as server:
+                worker=Thread(target=server.serve_forever,daemon=True)
+                worker.start()
+                def post(body, extra=None):
+                    conn=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=5)
+                    try:
+                        headers={'Authorization':'Basic '+base64.b64encode(b'test:secret').decode(),
+                                 'Content-Encoding':'gzip','Transfer-Encoding':'chunked'}
+                        headers.update(extra or {})
+                        packed=gzip.compress(body)
+                        conn.request('POST','/ingest/national-highways',
+                                     [packed[:7],packed[7:]],headers,encode_chunked=True)
+                        response=conn.getresponse()
+                        return response.status,response.read()
+                    finally:
+                        conn.close()
+                try:
+                    status,body=post(keepalive)
+                    self.assertEqual(status,200)
+                    root=ET.fromstring(body)
+                    self.assertEqual(root.tag,'{http://www.w3.org/2003/05/soap-envelope}Envelope')
+                    self.assertEqual(root.find('.//{http://datex2.eu/schema/2/2_3}nationalIdentifier').text,'NTIS')
+                    self.assertEqual(post(event)[0],200)
+                    self.assertEqual(post(event)[0],200)
+                    self.assertEqual(post(event,{'Content-Length':'1'})[0],400)
+                    self.assertEqual(post(event,{'Authorization':'wrong'})[0],401)
+                    with patch('receiver.LIMIT',64),patch('receiver.SMALL_LIMIT',32):
+                        self.assertEqual(post(event)[0],413)
+                    self.assertEqual(monitor.snapshot()['feeds']['keepalive']['accepted'],1)
+                    self.assertEqual(monitor.snapshot()['feeds']['SituationPublication']['full_refresh'],2)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute('SELECT count(*) FROM inbox').fetchone()[0],1)
+                finally:
+                    server.shutdown()
+                    worker.join()
