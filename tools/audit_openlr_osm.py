@@ -29,6 +29,45 @@ class Graph(osmium.SimpleHandler):
         self.edges={}
         self.cells=collections.defaultdict(set)
         self.out=collections.defaultdict(set)
+        self.no_turns=collections.defaultdict(set)
+        self.only_turns=collections.defaultdict(set)
+        self.unsupported_ways=set()
+        self.restrictions_seen=set()
+        self.restriction_counts=collections.Counter()
+    def relation(self,r):
+        tags=r.tags
+        if tags.get('type')!='restriction' or r.id in self.restrictions_seen:
+            return
+        self.restrictions_seen.add(r.id)
+        members=[(m.type,m.ref,m.role) for m in r.members]
+        ways={ref for typ,ref,role in members if typ=='w'}
+        f=[ref for typ,ref,role in members if typ=='w' and role=='from']
+        t=[ref for typ,ref,role in members if typ=='w' and role=='to']
+        v=[ref for typ,ref,role in members if typ=='n' and role=='via']
+        kind=tags.get('restriction:motorcar') or tags.get('restriction:motor_vehicle') or tags.get('restriction','')
+        exceptions={x.strip() for x in tags.get('except','').split(';')}
+        if exceptions & {'motorcar','motor_vehicle','vehicle'}:
+            self.restriction_counts['excepted']+=1
+            return
+        if (len(f)!=1 or len(t)!=1 or len(v)!=1 or len(members)!=3
+            or any('conditional' in tag.k for tag in tags)
+            or not kind.startswith(('no_','only_'))
+            or f==t):
+            self.unsupported_ways.update(ways)
+            self.restriction_counts['unsupported']+=1
+            return
+        table=self.no_turns if kind.startswith('no_') else self.only_turns
+        table[(v[0],f[0])].add(t[0])
+        self.restriction_counts['node_based']+=1
+
+    def turn_allowed(self,previous,next_edge):
+        node=self.edges[previous][1]
+        key=(node,previous[0])
+        if next_edge[0] in self.no_turns.get(key,()):
+            return False
+        only=self.only_turns.get(key)
+        return not only or next_edge[0] in only
+
     def way(self,w):
         tags=w.tags
         highway=tags.get('highway','')

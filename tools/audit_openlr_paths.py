@@ -23,7 +23,7 @@ def projection(p,u,v):
     den=dx*dx+dy*dy
     return max(0,min(1,((p[0]-u[0])*scale*dx+(p[1]-u[1])*dy)/den)) if den else 0
 
-def candidates(graph,p,last):
+def candidates(graph,p,last,diagnostics=None):
     coord=(p.lon,p.lat)
     angle=(p.bear+(180 if last else 0))%360
     rows=graph.nearby(coord,angle,int(p.frc.value),p.fow.name,last)
@@ -35,6 +35,11 @@ def candidates(graph,p,last):
         fraction=projection(coord,edge[2],edge[3])
         score=d+delta*0.5+c*15+(0 if f else 10)
         out.append((score,key,fraction))
+    if diagnostics is not None:
+        diagnostics['eligible_candidates']+=len(out)
+        diagnostics['truncated_lrps']+=int(len(out)>MAX_CANDIDATES)
+        diagnostics['no_nearby_road_lrps']+=int(not rows)
+        diagnostics['bearing_filtered_lrps']+=int(bool(rows) and not out)
     return sorted(out)[:MAX_CANDIDATES]
 
 def length(graph,key):
@@ -44,7 +49,7 @@ def length(graph,key):
 def reverse_key(key):
     return key[0],key[1],-key[2]
 
-def paths_from(graph,source,targets,cap,visits=MAX_VISITS):
+def paths_from(graph,source,targets,cap,visits=MAX_VISITS,blocked=frozenset()):
     """Shortest directed paths to projected target locations.
     State includes incoming edge to exclude immediate U-turns.
     No OSM turn restriction relations are applied yet.
@@ -77,14 +82,14 @@ def paths_from(graph,source,targets,cap,visits=MAX_VISITS):
         settled+=1
         node=graph.edges[prev][1]
         for j,k,f in goals.get(node,()):
-            if k==reverse_key(prev): continue
+            if k==reverse_key(prev) or (prev,k) in blocked or not graph.turn_allowed(prev,k): continue
             total=d+f*length(graph,k)
             if total<=cap and (j not in results or total<results[j][0]):
                 results[j]=(total,reconstruct(prev)+(k,))
         if len(results)==len(targets) and d>=max(v[0] for v in results.values()):
             break
         for k in graph.out.get(node,()):
-            if k==reverse_key(prev): continue
+            if k==reverse_key(prev) or (prev,k) in blocked or not graph.turn_allowed(prev,k): continue
             nd=d+length(graph,k)
             if nd>cap or nd>=best.get(k,float('inf')): continue
             best[k]=nd
@@ -187,10 +192,12 @@ def endpoint_score(graph,choice,positive,negative,nodes):
         reverse_closer=sum(reverse)+10<sum(errors),
         _geometry=clipped,_edges=trimmed_edges(graph,path,start,end,positive,negative))
 
-def match(graph,pts,offsets=None,nodes=None,source_confirmed=False):
+def match(graph,pts,offsets=None,nodes=None,source_confirmed=False,diagnostics=None):
     if len(pts)!=2: return 'multi_lrp_deferred',None,0
-    starts=candidates(graph,pts[0],False)
-    ends=candidates(graph,pts[1],True)
+    local=collections.Counter()
+    starts=candidates(graph,pts[0],False,local)
+    ends=candidates(graph,pts[1],True,local)
+    if diagnostics is not None: diagnostics.update(local)
     if not starts or not ends: return 'missing_candidate',None,0
     expected=pts[0].dnp
     if not math.isfinite(expected) or expected<=0: return 'invalid_dnp',None,0
@@ -209,6 +216,25 @@ def match(graph,pts,offsets=None,nodes=None,source_confirmed=False):
             if d<=0: continue
             score=start[0]+ends[j][0]+abs(d-expected)*0.5
             choices.append((score,d,path,start[2],ends[j][2]))
+    # Limited alternative search for the best preliminary endpoint pair.
+    if choices:
+        seed=min(choices)
+        path=seed[2]
+        source=next(x for x in starts if x[1]==path[0] and x[2]==seed[3])
+        target=next(x for x in ends if x[1]==path[-1] and x[2]==seed[4])
+        transitions=list(zip(path,path[1:]))
+        indices=sorted(set([0,len(transitions)//2,len(transitions)-1])) if transitions else []
+        for i in indices:
+            found,bounded,n=paths_from(graph,source,[target],cap,blocked=frozenset([transitions[i]]))
+            visits+=n
+            exhausted|=bounded
+            if diagnostics is not None: diagnostics['alternative_searches']+=1
+            for d,alternative in found.values():
+                if d>0 and abs(d-expected)<=tolerance:
+                    item=(source[0]+target[0]+abs(d-expected)*0.5,d,alternative,source[2],target[2])
+                    if item not in choices:
+                        choices.append(item)
+                        if diagnostics is not None: diagnostics['additional_paths']+=1
     if not choices: return ('search_bounded' if exhausted else 'no_distance_compatible_path'),None,visits
     choices.sort()
     baseline_best=choices[0]
@@ -254,9 +280,11 @@ def match(graph,pts,offsets=None,nodes=None,source_confirmed=False):
         endpoint_details['equivalent_trimmed_candidates']=equivalent_count
         endpoint_details['non_equivalent_candidates']=len(rivals)
         endpoint_details['source_direction_confirmed']=source_confirmed
+        endpoint_details['candidate_search_truncated']=bool(local['truncated_lrps'])
+        endpoint_details['unsupported_restriction_way']=any(k[0] in graph.unsupported_ways for k in best[2])
         endpoint_details['confidence_tier']=(
             'rejected' if not viable else
-            'uncertain' if status!='distinct_trimmed_candidate' or not source_confirmed else
+            'uncertain' if status!='distinct_trimmed_candidate' or not source_confirmed or endpoint_details['candidate_search_truncated'] or endpoint_details['unsupported_restriction_way'] else
             'strong_diagnostic' if within_bin and max(endpoint_details['start_error_m'],endpoint_details['end_error_m'])<=5 else
             'probable_diagnostic')
         endpoint_details.pop('_geometry')
@@ -289,6 +317,8 @@ def audit(dbpath,files,limit,trim_offsets=False):
     clock=time.monotonic()
     counts=collections.Counter()
     examples=[]
+    diagnostics=collections.Counter()
+    direction_patterns=collections.Counter()
     visits=0
     db=sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True)
     try:
@@ -307,8 +337,12 @@ def audit(dbpath,files,limit,trim_offsets=False):
                 if not all(inside((p.lon,p.lat)) for p in pts): continue
                 counts['pilot_links']+=1
                 a,b=nodes.get((version,(src or '').lower())),nodes.get((version,(dst or '').lower()))
-                confirmed=bool(src and start_node and src.lower()==start_node.lower() and str(in_link_direction).lower()=='true' and direction)
-                status,result,n=match(graph,pts,(loc.poffs,loc.noffs) if trim_offsets else None,(a,b) if a is not None and b is not None else None,confirmed)
+                start_position=('from' if src and start_node and src.lower()==start_node.lower() else 'to' if dst and start_node and dst.lower()==start_node.lower() else 'other_or_missing')
+                flag=str(in_link_direction).lower()
+                flag=flag if flag in ('true','false') else 'other_or_missing'
+                direction_patterns[start_position+'_'+flag]+=1
+                confirmed=bool(start_position=='from' and flag=='true' and direction)
+                status,result,n=match(graph,pts,(loc.poffs,loc.noffs) if trim_offsets else None,(a,b) if a is not None and b is not None else None,confirmed,diagnostics)
                 counts[status]+=1
                 visits+=n
                 if result:
@@ -317,6 +351,8 @@ def audit(dbpath,files,limit,trim_offsets=False):
                         if result.get('endpoints_within_allowance') and not result.get('reverse_closer'): counts['endpoint_compatible_paths']+=1
                         if result.get('rescored_winner_changed'): counts['rescored_winner_changed']+=1
                         counts['tier_'+result['confidence_tier']]+=1
+                        if result['unsupported_restriction_way']: counts['unsupported_restriction_candidate']+=1
+                        if result['candidate_search_truncated']: counts['truncated_candidate_result']+=1
                         if result['equivalent_trimmed_candidates']>1: counts['links_with_equivalent_candidates']+=1
                         if result['dnp_within_approx_bin']: counts['within_dnp_approx_bin']+=1
                         if not result['source_direction_confirmed']: counts['source_direction_unconfirmed']+=1
@@ -329,6 +365,8 @@ def audit(dbpath,files,limit,trim_offsets=False):
     return dict(private=True,map_matched=False,navigation_eligible=False,
         stage='two-LRP trimmed endpoint diagnostics' if trim_offsets else 'two-LRP untrimmed path candidates only',counts=dict(counts),examples=examples,
         graph_edges=len(graph.edges),graph_seconds=graph_seconds,search_seconds=round(time.monotonic()-clock,2),
+        restriction_counts=dict(graph.restriction_counts),candidate_diagnostics=dict(diagnostics),
+        direction_patterns=dict(direction_patterns),unsupported_restriction_ways=len(graph.unsupported_ways),
         settled_states=visits,max_states_per_start=MAX_VISITS,max_candidates_per_lrp=MAX_CANDIDATES,
         attribution='© OpenStreetMap contributors (ODbL); NTIS private diagnostics')
 
