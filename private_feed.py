@@ -58,7 +58,10 @@ def health(directory,now):
     try:
         feeds={}
         for name,kind,max_age in [('events','SituationPublication',900),('signals','VmsPublication',180)]:
-            latest=db.execute('SELECT MAX(received) FROM processed_payloads WHERE kind=?',(kind,)).fetchone()[0]
+            if name=='signals':
+                latest=db.execute('SELECT MAX(p.received) FROM processed_payloads p JOIN vms_processed v ON p.digest=v.digest WHERE p.kind=? AND v.error IS NULL',(kind,)).fetchone()[0]
+            else:
+                latest=db.execute('SELECT MAX(received) FROM processed_payloads WHERE kind=?',(kind,)).fetchone()[0]
             feeds[name]={'last_receipt':latest,'fresh':latest is not None and 0<=now-latest<=max_age,
                          'max_age_seconds':max_age}
         latest=db.execute('SELECT MAX(measured) FROM fused_measurements WHERE profile=0 AND reading IS NOT NULL').fetchone()[0]

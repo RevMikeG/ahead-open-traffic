@@ -143,7 +143,7 @@ def classify(data):
 def snapshot(db,path,resolver,now=None):
     now=time.time() if now is None else now
     items=[]
-    latest=db.execute("SELECT MAX(received) FROM processed_payloads WHERE kind='VmsPublication'").fetchone()[0]
+    latest=db.execute("SELECT MAX(p.received) FROM processed_payloads p JOIN vms_processed v ON p.digest=v.digest WHERE p.kind='VmsPublication' AND v.error IS NULL").fetchone()[0]
     feed_fresh=latest is not None and 0<=now-latest<=MAX_AGE
     observed={}
     for (raw,) in db.execute('SELECT data FROM signals'):

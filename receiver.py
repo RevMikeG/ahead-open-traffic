@@ -49,6 +49,15 @@ def validate(raw):
     kind, publication, _ = inspect_publication(raw)
     return kind, publication
 
+def is_full_refresh(kind, feed):
+    # Exact documented feed families, accepting typographical dash variants.
+    normalized = ' '.join((feed or '').replace('–','-').replace('—','-').split()).casefold()
+    return normalized in {
+        'SituationPublication': {'event data - full refresh'},
+        'VmsPublication': {'matrix signal device data - full refresh',
+                           'variable message sign device data - full refresh'},
+    }.get(kind, set())
+
 def inspect_publication(raw):
     # Decode first so UTF-16 cannot bypass declaration checks.
     text = raw.decode('utf-8-sig')
@@ -68,7 +77,7 @@ def inspect_publication(raw):
     if not pubs and value(root, 'nationalIdentifier') == 'NTIS' and value(root, 'country') == 'gb':
         kind = 'keepalive'
     feed = value(pubs[0], 'feedType') if len(pubs) == 1 else None
-    full_refresh = bool(kind in ('SituationPublication', 'VmsPublication') and feed and feed.strip().lower().endswith('full refresh'))
+    full_refresh = is_full_refresh(kind, feed)
     publication = None
     if len(pubs) == 1:
         try:

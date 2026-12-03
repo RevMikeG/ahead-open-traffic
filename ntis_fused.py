@@ -64,9 +64,11 @@ def process(db, raw, received):
             measurement=first(b,field)
             if measurement is None: continue
             reading=number(value(measurement,sub),lo,hi)
+            if (value(measurement,'dataError') or '').lower() in ('true','1'):
+                reading=None
             confidence=number(value(ext,'confidence'),0,100)
             # Only use the observed publication default or explicit measurement time.
-            specific=value(e,'time')
+            specific=value(b,'measurementOrCalculationTime') or value(e,'time')
             measured=stamp(specific) if specific else default
             if measured>published+120: continue
             db.execute("""INSERT INTO fused_measurements VALUES (?,?,?,?,?,?,?,?,?)
@@ -137,7 +139,7 @@ def snapshot(db,path,resolver,now=None):
             items.append(item)
     counts={kind+('_profile' if profile else '_actual'):count for kind,profile,count in db.execute(
         'SELECT kind,profile,COUNT(*) FROM fused_measurements GROUP BY kind,profile')}
-    latest=db.execute('SELECT MAX(measured) FROM fused_measurements WHERE profile=0').fetchone()[0]
+    latest=db.execute('SELECT MAX(measured) FROM fused_measurements WHERE profile=0 AND reading IS NOT NULL').fetchone()[0]
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps({'private':True,'redistribution_allowed':False,'navigation_eligible':False,
         'generated_at':now,'expires_at':now+60,'latest_measurement':latest,
