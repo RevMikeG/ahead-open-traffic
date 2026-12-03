@@ -92,7 +92,68 @@ def paths_from(graph,source,targets,cap,visits=MAX_VISITS):
             heapq.heappush(queue,(nd,k))
     return results,False,settled
 
-def match(graph,pts):
+def interpolate(a,b,t):
+    return tuple(x+t*(y-x) for x,y in zip(a,b))
+
+def geometry(graph,path,start,end):
+    if not path or not 0<=start<=1 or not 0<=end<=1:
+        raise ValueError('Invalid projected path')
+    if len(path)==1 and end<start:
+        raise ValueError('Reversed projection')
+    result=[]
+    for i,key in enumerate(path):
+        edge=graph.edges[key]
+        if i and graph.edges[path[i-1]][1]!=edge[0]:
+            raise ValueError('Disconnected path')
+        a,b=edge[2:4]
+        p=interpolate(a,b,start if i==0 else 0)
+        q=interpolate(a,b,end if i==len(path)-1 else 1)
+        if not result: result.append(p)
+        elif distance(result[-1],p)>0.1: raise ValueError('Discontinuous geometry')
+        if q!=result[-1]: result.append(q)
+    return result
+
+def trim(points,positive,negative):
+    if not all(math.isfinite(x) and 0<=x<=1 for x in (positive,negative)):
+        raise ValueError('Invalid offset')
+    if positive+negative>=1:
+        raise ValueError('Offsets leave no positive length')
+    lengths=[distance(a,b) for a,b in zip(points,points[1:])]
+    total=sum(lengths)
+    if total<=0: raise ValueError('Zero path length')
+    lo,hi=positive*total,(1-negative)*total
+    result=[]
+    walked=0
+    for a,b,m in zip(points,points[1:],lengths):
+        if m>0 and walked+m>lo and walked<hi:
+            p=interpolate(a,b,max(0,(lo-walked)/m))
+            q=interpolate(a,b,min(1,(hi-walked)/m))
+            if not result or distance(result[-1],p)>0.001: result.append(p)
+            if distance(result[-1],q)>0.001: result.append(q)
+        walked+=m
+    if len(result)<2: raise ValueError('Degenerate trimmed geometry')
+    return result,total,hi-lo
+
+def endpoint_score(graph,choice,positive,negative,nodes):
+    score,d,path,start,end=choice
+    points=geometry(graph,path,start,end)
+    clipped,total,remaining=trim(points,positive,negative)
+    a,b=nodes
+    errors=(distance(clipped[0],a),distance(clipped[-1],b))
+    reverse=(distance(clipped[0],b),distance(clipped[-1],a))
+    allowance=min(50,15+total/512)
+    return score+2*sum(errors),dict(
+        positive_offset=positive,negative_offset=negative,
+        trimmed_distance_m=round(remaining,2),
+        start_error_m=round(errors[0],2),end_error_m=round(errors[1],2),
+        reverse_error_m=round(sum(reverse),2),
+        endpoint_allowance_m=round(allowance,2),
+        endpoints_within_allowance=max(errors)<=allowance,
+        direction_ambiguous=abs(sum(errors)-sum(reverse))<=10,
+        reverse_closer=sum(reverse)+10<sum(errors),
+        _geometry=clipped)
+
+def match(graph,pts,offsets=None,nodes=None):
     if len(pts)!=2: return 'multi_lrp_deferred',None,0
     starts=candidates(graph,pts[0],False)
     ends=candidates(graph,pts[1],True)
@@ -116,7 +177,43 @@ def match(graph,pts):
             choices.append((score,d,path,start[2],ends[j][2]))
     if not choices: return ('search_bounded' if exhausted else 'no_distance_compatible_path'),None,visits
     choices.sort()
-    best=choices[0]
+    baseline_best=choices[0]
+    if offsets is not None:
+        positive,negative=offsets
+        if positive+negative>=1:
+            return 'offset_quantisation_deferred',None,visits
+        if nodes is None:
+            return 'missing_ntis_endpoints',None,visits
+        ranked=[]
+        for choice in choices:
+            try:
+                rank,details=endpoint_score(graph,choice,positive,negative,nodes)
+                ranked.append((rank,choice,details))
+            except ValueError:
+                continue
+        if not ranked:
+            return 'invalid_trimmed_geometry',None,visits
+        ranked.sort(key=lambda x:(x[0],x[1]))
+        viable=[r for r in ranked if r[2]['endpoints_within_allowance'] and not r[2]['reverse_closer']]
+        pool=viable or ranked
+        best=pool[0][1]
+        endpoint_details=pool[0][2]
+        endpoint_details['rescored_winner_changed']=best!=baseline_best
+        endpoint_details['endpoint_compatible_candidates']=len(viable)
+        rivals=[]
+        for rank,choice,details in pool[1:]:
+            if choice[2]!=best[2] or max(distance(details['_geometry'][0],endpoint_details['_geometry'][0]),distance(details['_geometry'][-1],endpoint_details['_geometry'][-1]))>5:
+                rivals.append(rank)
+        gap=rivals[0]-pool[0][0] if rivals else None
+        status=('endpoint_mismatch' if not viable else
+                'bounded_trimmed_candidate' if exhausted else
+                'ambiguous_trimmed_candidate' if endpoint_details['direction_ambiguous'] or (gap is not None and gap<25) else
+                'distinct_trimmed_candidate')
+        endpoint_details.pop('_geometry')
+        return status,dict(endpoint_details,distance_m=round(best[1],1),
+            encoded_m=expected,absolute_error_m=round(abs(best[1]-expected),1),
+            score_gap=round(gap,1) if gap is not None else None,edge_count=len(best[2])),visits
+    best=baseline_best
     # Collapse variants of the same ordered way sequence for this rough
     # diagnostic only; different projections may still be ambiguous.
     def signature(choice):
@@ -133,7 +230,7 @@ def match(graph,pts):
         'score_gap':round(gap,1) if gap is not None else None,
         'edge_count':len(best[2])},visits
 
-def audit(dbpath,files,limit):
+def audit(dbpath,files,limit,trim_offsets=False):
     clock=time.monotonic()
     graph=Graph()
     for f in files: graph.apply_file(str(f),locations=True,idx='flex_mem')
@@ -144,24 +241,35 @@ def audit(dbpath,files,limit):
     visits=0
     db=sqlite3.connect(dbpath.resolve().as_uri()+'?mode=ro',uri=True)
     try:
-        for encoded, in db.execute("""SELECT openlr FROM refs WHERE table_id='NTIS_Network_Links'
+        nodes={}
+        if trim_offsets:
+            for version,ident,lon,lat in db.execute("SELECT version,id,lon,lat FROM refs WHERE table_id='NTIS_Network_Nodes' AND lon IS NOT NULL AND lat IS NOT NULL"):
+                key=(version,ident.lower())
+                point=(lon,lat)
+                nodes[key]=point if key not in nodes or nodes[key]==point else None
+        for encoded,version,src,dst in db.execute("""SELECT openlr,version,from_node,to_node FROM refs WHERE table_id='NTIS_Network_Links'
              AND openlr IS NOT NULL ORDER BY id,occurrence"""):
             if counts['pilot_links']>=limit: break
             try:
-                pts=openlr.binary_decode(encoded).points
+                loc=openlr.binary_decode(encoded)
+                pts=loc.points
                 if not all(inside((p.lon,p.lat)) for p in pts): continue
                 counts['pilot_links']+=1
-                status,result,n=match(graph,pts)
+                a,b=nodes.get((version,(src or '').lower())),nodes.get((version,(dst or '').lower()))
+                status,result,n=match(graph,pts,(loc.poffs,loc.noffs) if trim_offsets else None,(a,b) if a is not None and b is not None else None)
                 counts[status]+=1
                 visits+=n
                 if result:
                     counts['distance_compatible_paths']+=1
+                    if trim_offsets:
+                        if result.get('endpoints_within_allowance') and not result.get('reverse_closer'): counts['endpoint_compatible_paths']+=1
+                        if result.get('rescored_winner_changed'): counts['rescored_winner_changed']+=1
                     if len(examples)<10: examples.append(dict(status=status,**result))
             except Exception as exc:
                 counts['error_'+type(exc).__name__]+=1
     finally: db.close()
     return dict(private=True,map_matched=False,navigation_eligible=False,
-        stage='two-LRP untrimmed path candidates only',counts=dict(counts),examples=examples,
+        stage='two-LRP trimmed endpoint diagnostics' if trim_offsets else 'two-LRP untrimmed path candidates only',counts=dict(counts),examples=examples,
         graph_edges=len(graph.edges),graph_seconds=graph_seconds,search_seconds=round(time.monotonic()-clock,2),
         settled_states=visits,max_states_per_start=MAX_VISITS,max_candidates_per_lrp=MAX_CANDIDATES,
         attribution='© OpenStreetMap contributors (ODbL); NTIS private diagnostics')
@@ -171,6 +279,7 @@ if __name__=='__main__':
     p.add_argument('database',type=Path)
     p.add_argument('osm',nargs='+',type=Path)
     p.add_argument('--limit',type=int,default=100)
+    p.add_argument('--trim-offsets',action='store_true')
     a=p.parse_args()
     if not 1<=a.limit<=1000: p.error('Pilot limit must be 1–1000')
-    print(json.dumps(audit(a.database,a.osm,a.limit),indent=2,sort_keys=True))
+    print(json.dumps(audit(a.database,a.osm,a.limit,a.trim_offsets),indent=2,sort_keys=True))
