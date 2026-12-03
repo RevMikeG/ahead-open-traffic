@@ -1,4 +1,4 @@
-"""Private VMS state; only observed advisorySpeed semantics are enabled."""
+"""Private VMS last-observed state with conservative freshness and direction gates."""
 import gzip
 import json
 import math
@@ -92,14 +92,64 @@ def catchup(db,inbox,batch=200):
             errors+=1
     return len(rows),errors
 
+def classify(data):
+    """Interpret the last observed state, not an assertion of current legal limits."""
+    result={'mandatory_mph':None,'advisory_mph':None,'lane_closed_reported':False,
+            'lane_open_reported':False,'closed_lanes':[], 'lane_count':None,
+            'state':'unavailable'}
+    if not data.get('working'):
+        return result
+    pics=data.get('pictograms',[])
+    if not pics:
+        result['state']='unknown'
+        return result
+    descriptions={p.get('description') for p in pics}
+    if descriptions == {'blankVoid'}:
+        result['state']='blank'
+        return result
+    result['state']='reported'
+    # Mixed clearance and restriction indications cannot establish a single
+    # current speed for this unit. Do not infer a lane from the sign index.
+    for kind,key in [('maximumSpeedLimitedToTheFigureIndicated','mandatory_mph'),
+                     ('advisorySpeed','advisory_mph')]:
+        relevant=[p for p in pics if p.get('description')==kind]
+        speeds={p.get('speed_mph') for p in relevant}
+        if len(speeds)==1 and not ({'blankVoid','other'} & descriptions) and not (
+            key=='advisory_mph' and 'endOfAdvisorySpeed' in descriptions):
+            v=next(iter(speeds))
+            if type(v) is int and 5<=v<=70 and v%5==0:
+                result[key]=v
+    result['lane_closed_reported']='laneClosed' in descriptions
+    result['lane_open_reported']='laneOpen' in descriptions
+    lanes={'lane1ClosedOf3':(3,[1]),'lane1ClosedOf4':(4,[1]),
+           'lanes3And4ClosedOf4':(4,[3,4])}
+    explicit=[lanes[d] for d in descriptions if d in lanes]
+    if len(explicit)==1 and not ({'blankVoid','other','laneOpen'} & descriptions):
+        result['lane_count'],result['closed_lanes']=explicit[0]
+    if 'endOfAdvisorySpeed' in descriptions:
+        result['advisory_end_reported']=True
+    return result
+
 def snapshot(db,path,resolver,now=None):
     now=time.time() if now is None else now
     items=[]
+    latest=db.execute("SELECT MAX(received) FROM processed_payloads WHERE kind='VmsPublication'").fetchone()[0]
+    feed_fresh=latest is not None and 0<=now-latest<=MAX_AGE
+    observed={}
+    for (raw,) in db.execute('SELECT data FROM signals'):
+        state=classify(json.loads(raw))
+        for key in ('mandatory_mph','advisory_mph','lane_closed_reported','lane_open_reported','closed_lanes'):
+            if state[key]:
+                observed[key]=observed.get(key,0)+1
+        key=state['state']
+        observed[key]=observed.get(key,0)+1
     for table,version,ident,idx,published,raw in db.execute(
         'SELECT table_id,version,unit_id,signal_index,publication,data FROM signals WHERE publication>=? AND publication<=?',
         (now-MAX_AGE,now)):
         data=json.loads(raw)
-        if not data['working'] or not data['pictograms']: continue
+        if not feed_fresh: continue
+        state=classify(data)
+        if state['state']!='reported': continue
         asset=resolver.lookup(version,table,ident)
         if not asset or asset['lat'] is None or asset['lon'] is None: continue
         link=resolver.lookup(asset['link_version'] or version,'NTIS_Network_Links',asset['link_id'] or '')
@@ -107,9 +157,12 @@ def snapshot(db,path,resolver,now=None):
             'name':asset['name'],'coordinates':[asset['lon'],asset['lat']],
             'road':link['road'] if link else None,'source_direction':link['direction'] if link else None,
             'directionVerified':False,'publication':published,'expires_at':published+MAX_AGE,
-            'pictograms':data['pictograms'],'redistribution_allowed':False})
+            'pictograms':data['pictograms'],'last_observed':state,
+            'navigation_eligible':False,'redistribution_allowed':False})
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps({'private':True,'generated_at':now,'expires_at':now+60,'signals':items,
+        'feed':{'last_new_receipt':latest,'fresh':feed_fresh,'max_age_seconds':MAX_AGE},
+        'last_observed_counts':observed,'navigation_eligible':False,
         'attribution':'Powered by National Highways’ Transport Data Feeds'},allow_nan=False))
     os.replace(tmp,path)
     return len(items)
