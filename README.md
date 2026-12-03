@@ -28,4 +28,4 @@ Run `python3 collector.py --once --country NL`. Current traffic feed: https://op
 
 ## France
 
-Run `python3 collector.py --once --country FR`. Source: https://transport.data.gouv.fr/resources/79173 (real-time events, not the hourly aggregation). Licence Ouverte 2.0. Coverage is the non-concession national road network only. The current adapter accepts explicit point locations; unresolved linear or coded locations are omitted. Live compatibility still requires validation. No credentials needed for the published open dataset.
+Run `python3 collector.py --once --country FR`. Source: https://tipi.bison-fute.gouv.fr/bison-fute-ouvert/publicationsDIR/Evenementiel-DIR/grt/RRN/content.xml (hourly aggregate). Source publication timestamp is exposed and snapshots older than 75 minutes are rejected. Incremental real-time ingestion remains future work. Licence Ouverte 2.0. Coverage is the non-concession national road network only. The current adapter accepts explicit point locations; unresolved linear or coded locations are omitted. Live compatibility still requires validation. No credentials needed for the published open dataset.

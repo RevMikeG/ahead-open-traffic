@@ -43,6 +43,21 @@ def geometry(record):
                 return {'type': 'Point', 'coordinates': points[0]}
     return None
 
+def road_ref(r):
+    direct = value(r, 'roadNumber')
+    if direct:
+        return direct
+    for n in nodes(r, 'name'):
+        if value(n, 'tpegOtherPointDescriptorType') == 'linkName':
+            return value(n, 'value')
+    return None
+
+def public_description(r):
+    for n in nodes(r, 'generalPublicComment'):
+        if value(n, 'commentType') == 'description':
+            return value(n, 'value') or ''
+    return ''
+
 def classify(r):
     t = typ(r)
     if t == 'Accident': return 'accident'
@@ -56,10 +71,13 @@ def classify(r):
         if v in ('laneClosures', 'laneClosed'): return 'lane_restriction'
     return None
 
-def parse(raw, now, country, source, attribution, license_id, license_url):
+def xml_root(raw):
     if b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
         raise ValueError('XML declarations not supported')
-    root = ET.fromstring(raw)
+    return ET.fromstring(raw)
+
+def parse(raw, now, country, source, attribution, license_id, license_url):
+    root = xml_root(raw)
     publication = any(local(e.tag) in ('SituationPublication', 'situationPublication') or typ(e) == 'SituationPublication' for e in root.iter())
     if not publication:
         raise ValueError('Not a DATEX II SituationPublication')
@@ -94,7 +112,7 @@ def parse(raw, now, country, source, attribution, license_id, license_url):
                 stats['invalid'] += 1
                 continue
             ident = f"{country}:{source}:{s.get('id')}:{r.get('id')}"
-            out[ident] = {'id': ident, 'country': country, 'source': source, 'type': kind, 'severity': value(r,'severity'), 'geometry': g, 'road_ref': value(r,'roadNumber'), 'road_name': None, 'direction': None, 'start': start.isoformat(), 'end': end.isoformat() if end else None, 'title': '', 'description': '', 'language': None, 'attribution': attribution, 'license': license_id, 'license_url': license_url}
+            out[ident] = {'id': ident, 'country': country, 'source': source, 'type': kind, 'severity': value(r,'severity') or value(s,'overallSeverity'), 'geometry': g, 'road_ref': road_ref(r), 'road_name': None, 'direction': None, 'source_direction': value(r, 'tpegDirection'), 'start': start.isoformat(), 'end': end.isoformat() if end else None, 'title': '', 'description': public_description(r), 'language': 'fr' if country == 'FR' else None, 'attribution': attribution, 'license': license_id, 'license_url': license_url}
     logging.info('%s DATEX II diagnostics: %s; accepted=%d', country, stats, len(out))
     if stats['records'] and not out and stats['unlocated']:
         raise ValueError('No supported geographical incidents; location decoder needed')
