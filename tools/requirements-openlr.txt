@@ -1,0 +1,2 @@
+# Optional offline audit dependency; not required by live services.
+openlr==1.0.1
