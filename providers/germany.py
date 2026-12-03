@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import time
+import re
 from .finland import timestamp
 
 BASE = 'https://verkehr.autobahn.de/o/autobahn'
@@ -73,12 +74,21 @@ def normalise(payload, road, service, now):
         items.append({'id': 'DE:autobahn:' + str(r['identifier']), 'country':'DE', 'source':'autobahn', 'type':kind, 'severity':None, 'geometry':{'type':'Point','coordinates':[lon,lat]}, 'road_ref':road, 'road_name':None, 'direction':None, 'source_direction':r.get('subtitle'), 'start':start.isoformat(), 'end':end.isoformat() if end else None, 'title':r.get('title') or '', 'description':'\n'.join(lines), 'language':'de', 'attribution':ATTRIBUTION, 'license':None, 'license_url':None, 'redistribution_allowed':False})
     return items
 
-def fetch(now):
+def validate_road(road):
+    road = road.strip().upper().replace(' ', '')
+    if not re.fullmatch(r'A[1-9][0-9]{0,2}', road):
+        raise ValueError('Expected a German motorway number, e.g. A7')
+    return road
+
+def fetch_road(road, now):
+    road = validate_road(road)
     result = {}
-    for road in ROADS:
-        for service in ('warning','closure','roadworks'):
-            payload = get_json(f'{BASE}/{road}/services/{service}')
-            for item in normalise(payload, road, service, now):
-                result[item['id']] = item
-            time.sleep(1)
+    for service in ('warning','closure','roadworks'):
+        payload = get_json(f'{BASE}/{road}/services/{service}')
+        for item in normalise(payload, road, service, now):
+            result[item['id']] = item
+        time.sleep(1)
     return sorted(result.values(), key=lambda i:i['id'])
+
+def fetch(now):
+    raise ValueError('Germany is on-demand only; use server.py --enable-private-de')

@@ -50,7 +50,7 @@ def cycle(directory, countries=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--once', action='store_true')
-    p.add_argument('--country', choices=sorted(PROVIDERS), action='append')
+    p.add_argument('--country', choices=sorted(DEFAULT_PROVIDERS), action='append')
     p.add_argument('--output', default='data')
     p.add_argument('--interval', type=int, default=300)
     args = p.parse_args()
