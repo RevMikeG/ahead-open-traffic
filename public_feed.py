@@ -2,6 +2,11 @@
 import argparse
 import gzip
 import json
+import os
+import sqlite3
+import time
+from urllib.parse import urlsplit, parse_qs
+import private_feed
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
@@ -28,12 +33,43 @@ def load_snapshot(directory, country, now):
         raise ValueError('Restricted snapshot')
     return raw
 
-def handler(directory, enabled):
+def handler(directory, enabled, credentials=None, enable_uk=False):
     class Feed(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def end_headers(self):
+            if getattr(self,'_headers_buffer',None) and not any(h.lower().startswith(b'cache-control:') for h in self._headers_buffer):
+                self.send_header('Cache-Control','private, no-store')
+            super().end_headers()
+
         def do_GET(self):
+            parsed=urlsplit(self.path)
+            if parsed.path in private_feed.ROUTES or parsed.path==private_feed.HEALTH:
+                if not enable_uk:
+                    return self.send_error(404)
+                if not private_feed.authorised(self.headers,credentials):
+                    return self.send_error(403)
+                try:
+                    params=parse_qs(parsed.query,strict_parsing=True,max_num_fields=1)
+                    if params and (set(params)!={'road'} or len(params['road'])!=1 or not private_feed.ROAD.fullmatch(params['road'][0])):
+                        raise ValueError('Invalid road')
+                    road=params.get('road',[None])[0]
+                    if parsed.path.endswith('GB.fused.json') and not road:
+                        return self.send_error(400,'Road required')
+                    if road and parsed.path not in ('/v1/countries/GB.signals.json','/v1/countries/GB.fused.json'):
+                        return self.send_error(400,'Road filter unsupported')
+                except ValueError:
+                    return self.send_error(400,'Invalid query')
+                try:
+                    doc=private_feed.load(directory/'ntis',parsed.path,road,time.time())
+                    raw=json.dumps(doc,allow_nan=False,separators=(',',':')).encode()
+                    if len(raw)>LIMIT: raise ValueError('Response too large')
+                except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
+                    return self.send_error(503,'Snapshot unavailable')
+                return self.reply(raw)
+            if credentials and not private_feed.authorised(self.headers,credentials):
+                return self.send_error(403)
             country = next((c for c in enabled if self.path == '/v1/countries/' + c + '.json'), None)
             if country is None:
                 self.send_error(404)
@@ -43,6 +79,9 @@ def handler(directory, enabled):
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 self.send_error(503, 'Snapshot unavailable')
                 return
+            self.reply(raw)
+
+        def reply(self,raw):
             compressed = 'gzip' in [v.strip() for v in self.headers.get('Accept-Encoding','').split(',')]
             if compressed:
                 raw = gzip.compress(raw, mtime=0)
@@ -62,8 +101,14 @@ def main():
     p.add_argument('--data', default='data')
     p.add_argument('--port', type=int, default=8768)
     p.add_argument('--country', choices=COUNTRIES, action='append', required=True)
+    p.add_argument('--enable-private-uk',action='store_true',help='Owner-only evaluation; verify subscriber terms first')
     args = p.parse_args()
-    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country)) as http:
+    cid=os.environ.get('AHEAD_ACCESS_ID','')
+    secret=os.environ.get('AHEAD_ACCESS_PASSWORD','')
+    if bool(cid)!=bool(secret): p.error('Set both AHEAD_ACCESS_ID and AHEAD_ACCESS_PASSWORD')
+    credentials=(cid,secret) if cid and secret else None
+    if args.enable_private_uk and not credentials: p.error('Private UK requires origin credentials')
+    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk)) as http:
         http.serve_forever()
 
 if __name__ == '__main__':

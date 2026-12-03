@@ -1,0 +1,107 @@
+"""Opt-in, authenticated owner-only NTIS diagnostic API.
+
+Never exposes raw files, credentials, inbox, or navigation-authoritative data.
+Confirm subscriber terms before enabling remote UK access.
+"""
+import hmac
+import json
+import math
+import re
+import sqlite3
+from datetime import datetime, timezone
+
+MAX_BYTES=64*1024*1024
+MAX_AGE=180
+ATTRIBUTION="Powered by National Highways’ Transport Data Feeds"
+ROUTES={
+    '/v1/countries/GB.json':('GB.private.json','incidents'),
+    '/v1/countries/GB.signals.json':('GB.signals.private.json','signals'),
+    '/v1/countries/GB.fused.json':('GB.fused.private.json','links'),
+}
+HEALTH='/v1/countries/health.json'
+ROAD=re.compile(r'[AM][0-9]{1,5}(?:\(M\))?')
+
+def authorised(headers, credentials):
+    if not credentials:
+        return False
+    expected_id,expected_secret=credentials
+    ids=headers.get_all('CF-Access-Client-Id',[])
+    secrets=headers.get_all('CF-Access-Client-Secret',[])
+    if len(ids)!=1 or len(secrets)!=1:
+        return False
+    a=hmac.compare_digest(ids[0].encode(),expected_id.encode())
+    b=hmac.compare_digest(secrets[0].encode(),expected_secret.encode())
+    return a and b
+
+def epoch(v):
+    if isinstance(v,str):
+        d=datetime.fromisoformat(v)
+        if d.tzinfo is None: raise ValueError('Missing timezone')
+        v=d.timestamp()
+    if type(v) not in (int,float) or not math.isfinite(v):
+        raise ValueError('Invalid timestamp')
+    return v
+
+def read_doc(path,now):
+    with path.open('rb') as f:
+        raw=f.read(MAX_BYTES+1)
+    if len(raw)>MAX_BYTES: raise ValueError('Snapshot too large')
+    d=json.loads(raw)
+    generated,expiry=epoch(d['generated_at']),epoch(d['expires_at'])
+    if not generated<=now<expiry or expiry<=generated:
+        raise ValueError('Snapshot expired')
+    if d.get('private') is not True: raise ValueError('Expected private snapshot')
+    return d
+
+def health(directory,now):
+    db=sqlite3.connect((directory/'live.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=2)
+    try:
+        feeds={}
+        for name,kind,max_age in [('events','SituationPublication',900),('signals','VmsPublication',180)]:
+            latest=db.execute('SELECT MAX(received) FROM processed_payloads WHERE kind=?',(kind,)).fetchone()[0]
+            feeds[name]={'last_receipt':latest,'fresh':latest is not None and 0<=now-latest<=max_age,
+                         'max_age_seconds':max_age}
+        latest=db.execute('SELECT MAX(measured) FROM fused_measurements WHERE profile=0 AND reading IS NOT NULL').fetchone()[0]
+        feeds['fused']={'latest_measurement':latest,'fresh':latest is not None and 0<=now-latest<=MAX_AGE,
+                        'max_age_seconds':MAX_AGE}
+        return feeds
+    finally:
+        db.close()
+
+def load(directory,path,road,now):
+    feeds=health(directory,now)
+    if path==HEALTH:
+        return {'schema_version':1,'private':True,'generated_at':now,'expires_at':now+30,
+                'feeds':feeds,'navigation_eligible':False}
+    filename,key=ROUTES[path]
+    feed={'incidents':'events','signals':'signals','links':'fused'}[key]
+    if not feeds[feed]['fresh']: raise ValueError('Feed stale')
+    d=read_doc(directory/filename,now)
+    items=d[key]
+    if not isinstance(items,list): raise ValueError('Invalid items')
+    result=[]
+    for item in items:
+        if key=='incidents':
+            if item.get('country')!='GB' or item.get('redistribution_allowed') is not False: continue
+            if item.get('end') and epoch(item['end'])<=now: continue
+            clean={k:item[k] for k in ('id','country','source','type','severity','geometry','start','end','attribution') if k in item}
+            clean['directionVerified']=False
+        elif key=='signals':
+            if item.get('redistribution_allowed') is not False or not epoch(item['publication'])<=now<epoch(item['expires_at']): continue
+            if road and item.get('road')!=road: continue
+            clean={k:item[k] for k in ('unit_id','index','road','coordinates','source_direction','publication','expires_at','last_observed') if k in item}
+            clean['directionVerified']=False
+        else:
+            ref=item.get('reference',{})
+            if ref.get('road')!=road or ref.get('status')!='source_direction_confirmed': continue
+            clean={'reference':{k:ref[k] for k in ('model_version','link_id','road','direction','status') if k in ref}}
+            for label in ('vehicles_per_hour','speed_kph','travel_time_seconds','profile_vehicles_per_hour','profile_speed_kph','profile_travel_time_seconds'):
+                m=item.get(label)
+                if isinstance(m,dict) and 0<=now-epoch(m['measured'])<=MAX_AGE:
+                    clean[label]=m
+            if not any(k in clean for k in ('vehicles_per_hour','speed_kph','travel_time_seconds')): continue
+        clean.update(navigation_eligible=False,redistribution_allowed=False)
+        result.append(clean)
+    return {'schema_version':1,'country':'GB','private':True,'redistribution_allowed':False,
+            'navigation_eligible':False,'generated_at':d['generated_at'],'expires_at':d['expires_at'],
+            'attribution':ATTRIBUTION,key:result}
