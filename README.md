@@ -41,3 +41,7 @@ Run `receiver.py` with NTIS_USERNAME and NTIS_PASSWORD in the environment. It bi
 ## Read-only snapshot API
 
 Run `python3 public_feed.py --country FI --country FR` for local validation on port 8768. Enable NL separately only after dataset-specific redistribution terms are confirmed. Only explicitly enabled FI/NL/FR country paths `/v1/countries/FI.json` etc. are served; expired snapshots return 503. Never proxy the raw data directory, NTIS inbox or German evaluation service. Use a separate HTTPS hostname or path route for this read-only API. Run the collector continuously to keep snapshots fresh. Source attribution and licence metadata remain in each incident.
+
+## Private UK event processor
+
+Run `python3 -u ntis_processor.py --once` to catch up with the private inbox. `--once` drains pending batches; omit it for continuous processing. Writes `data/ntis/live.sqlite3` and `data/ntis/GB.private.json` only. Non-event payloads are classified but not decoded. Unsupported schedules and unresolved or ambiguous points are excluded. Raw descriptions are not included in the snapshot. Record versions and cancellation tombstones are retained; no inference of cancellation from an omitted record. This is experimental and does not resolve network direction or validate full NTIS lifecycle semantics. The public API must not expose UK snapshots.
