@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from providers.datex2 import xml_root, local
+from ntis_resolve import ReferenceResolver
 
 XSI = '{http://www.w3.org/2001/XMLSchema-instance}type'
 ATTRIBUTION = 'Powered by National Highways’ Transport Data Feeds'
@@ -209,9 +210,11 @@ def active(data,now):
         return False
     return not data['periods'] or any(a<=now<b for a,b in data['periods'])
 
-def snapshot(db,path,now=None):
+def snapshot(db,path,now=None,resolver=None):
     now=time.time() if now is None else now
     items=[]
+    if resolver:
+        resolver.lookup.cache_clear()
     for sid,rid,publication,raw in db.execute('SELECT situation_id,id,publication,data FROM situation_records WHERE cancelled=0'):
         d=json.loads(raw)
         if not active(d,now):
@@ -223,7 +226,8 @@ def snapshot(db,path,now=None):
         points=[x['point'] for x in d['locations'] if 'point' in x]
         if len(points)!=1:
             continue
-        items.append({'id':'ntis:'+sid+':'+rid,'country':'GB','source':'ntis',
+        resolved=[resolver.resolve(x) for x in d['locations'] if 'reference' in x] if resolver else []
+        items.append({'network_references':resolved,'id':'ntis:'+sid+':'+rid,'country':'GB','source':'ntis',
             'type':d['type'],'severity':d['severity'],'geometry':{'type':'Point','coordinates':points[0]},
             'start':iso(d['start']),'end':iso(d['end']),'locations':d['locations'],
             'directionVerified':False,'attribution':ATTRIBUTION,'redistribution_allowed':False})
@@ -246,10 +250,11 @@ def main():
     logging.basicConfig(level=logging.INFO)
     args.data.mkdir(parents=True,exist_ok=True)
     db=connect(args.data/'live.sqlite3')
+    resolver=ReferenceResolver(args.data/'reference')
     try:
         while True:
             count,errors=catchup(db,args.data/'inbox.sqlite3')
-            n=snapshot(db,args.data/'GB.private.json')
+            n=snapshot(db,args.data/'GB.private.json',resolver=resolver)
             if count:
                 logging.info('NTIS processed %d payloads, %d errors, %d private active incidents',count,errors,n)
             if count==200:
@@ -258,6 +263,7 @@ def main():
                 break
             time.sleep(args.interval)
     finally:
+        resolver.close()
         db.close()
 
 if __name__=='__main__':

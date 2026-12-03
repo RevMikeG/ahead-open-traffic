@@ -1,0 +1,30 @@
+import tempfile
+import sqlite3
+import unittest
+from pathlib import Path
+from ntis_resolve import ReferenceResolver
+
+class ResolveTests(unittest.TestCase):
+    def test_exact_version_and_direction(self):
+        with tempfile.TemporaryDirectory() as d:
+            db=sqlite3.connect(Path(d)/'149.254.sqlite3')
+            db.executescript("""CREATE TABLE metadata(key,value);
+            INSERT INTO metadata VALUES ('version','149.254');
+            CREATE TABLE refs(version,table_id,id,name,lat,lon,road,direction,from_node,to_node,
+              start_node,in_link_direction,openlr,link_id,link_version,referent_node,chainage);""")
+            db.execute('INSERT INTO refs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ('149.254','NTIS_Network_Links','link','A1 northbound',None,None,'A1','northBound',
+                 'a','b','a','true','encoded','','','',None))
+            db.commit()
+            db.close()
+            r=ReferenceResolver(d)
+            self.addCleanup(r.close)
+            loc={'reference':{'version':'149.254','id':'link'},'start_node':{'version':'149.254','id':'a'},
+                 'start_chainage':0,'end_chainage':85}
+            result=r.resolve(loc)
+            self.assertEqual(result['status'],'source_direction_confirmed')
+            self.assertEqual(result['road'],'A1')
+            loc['start_node']['id']='b'
+            self.assertEqual(r.resolve(loc)['status'],'link_resolved')
+            loc['reference']['version']='149.255'
+            self.assertEqual(r.resolve(loc)['status'],'unresolved')
