@@ -134,6 +134,40 @@ def trim(points,positive,negative):
     if len(result)<2: raise ValueError('Degenerate trimmed geometry')
     return result,total,hi-lo
 
+def trimmed_edges(graph,path,start,end,positive,negative):
+    spans=[]
+    total=0.0
+    for i,key in enumerate(path):
+        a=start if i==0 else 0.0
+        b=end if i==len(path)-1 else 1.0
+        m=length(graph,key)
+        span=(b-a)*m
+        if span>0:
+            spans.append((key,a,b,m,total,span))
+            total+=span
+    lo,hi=positive*total,(1-negative)*total
+    out=[]
+    for key,a,b,m,walked,span in spans:
+        left=max(lo,walked)
+        right=min(hi,walked+span)
+        if right>left:
+            out.append((key,a+(left-walked)/m,a+(right-walked)/m,m))
+    return tuple(out)
+
+def equivalent(a,b):
+    """Conservative equivalence: identical ordered directed edges and
+    at least 90% length overlap in both candidates, endpoints within 5m.
+    Never merge distinct carriageway edge IDs or reversed directions.
+    """
+    x,y=a['_edges'],b['_edges']
+    if not x or tuple(v[0] for v in x)!=tuple(v[0] for v in y):
+        return False
+    overlap=sum(max(0,min(u[2],v[2])-max(u[1],v[1]))*u[3] for u,v in zip(x,y))
+    lengths=[sum((v[2]-v[1])*v[3] for v in z) for z in (x,y)]
+    if overlap<0.9*max(lengths): return False
+    return max(distance(a['_geometry'][0],b['_geometry'][0]),
+               distance(a['_geometry'][-1],b['_geometry'][-1]))<=5
+
 def endpoint_score(graph,choice,positive,negative,nodes):
     score,d,path,start,end=choice
     points=geometry(graph,path,start,end)
@@ -151,9 +185,9 @@ def endpoint_score(graph,choice,positive,negative,nodes):
         endpoints_within_allowance=max(errors)<=allowance,
         direction_ambiguous=abs(sum(errors)-sum(reverse))<=10,
         reverse_closer=sum(reverse)+10<sum(errors),
-        _geometry=clipped)
+        _geometry=clipped,_edges=trimmed_edges(graph,path,start,end,positive,negative))
 
-def match(graph,pts,offsets=None,nodes=None):
+def match(graph,pts,offsets=None,nodes=None,source_confirmed=False):
     if len(pts)!=2: return 'multi_lrp_deferred',None,0
     starts=candidates(graph,pts[0],False)
     ends=candidates(graph,pts[1],True)
@@ -201,15 +235,32 @@ def match(graph,pts,offsets=None,nodes=None):
         endpoint_details['rescored_winner_changed']=best!=baseline_best
         endpoint_details['endpoint_compatible_candidates']=len(viable)
         rivals=[]
+        equivalent_count=1
         for rank,choice,details in pool[1:]:
-            if choice[2]!=best[2] or max(distance(details['_geometry'][0],endpoint_details['_geometry'][0]),distance(details['_geometry'][-1],endpoint_details['_geometry'][-1]))>5:
+            if equivalent(endpoint_details,details):
+                equivalent_count+=1
+            else:
                 rivals.append(rank)
         gap=rivals[0]-pool[0][0] if rivals else None
         status=('endpoint_mismatch' if not viable else
                 'bounded_trimmed_candidate' if exhausted else
                 'ambiguous_trimmed_candidate' if endpoint_details['direction_ambiguous'] or (gap is not None and gap<25) else
                 'distinct_trimmed_candidate')
+        # DNP bins have a width of about 58.6m. This is a diagnostic
+        # approximation around the decoded centre, not a validity rule.
+        dnp_error=abs(best[1]-expected)
+        within_bin=dnp_error<=30
+        endpoint_details['dnp_within_approx_bin']=within_bin
+        endpoint_details['equivalent_trimmed_candidates']=equivalent_count
+        endpoint_details['non_equivalent_candidates']=len(rivals)
+        endpoint_details['source_direction_confirmed']=source_confirmed
+        endpoint_details['confidence_tier']=(
+            'rejected' if not viable else
+            'uncertain' if status!='distinct_trimmed_candidate' or not source_confirmed else
+            'strong_diagnostic' if within_bin and max(endpoint_details['start_error_m'],endpoint_details['end_error_m'])<=5 else
+            'probable_diagnostic')
         endpoint_details.pop('_geometry')
+        endpoint_details.pop('_edges')
         return status,dict(endpoint_details,distance_m=round(best[1],1),
             encoded_m=expected,absolute_error_m=round(abs(best[1]-expected),1),
             score_gap=round(gap,1) if gap is not None else None,edge_count=len(best[2])),visits
@@ -247,7 +298,7 @@ def audit(dbpath,files,limit,trim_offsets=False):
                 key=(version,ident.lower())
                 point=(lon,lat)
                 nodes[key]=point if key not in nodes or nodes[key]==point else None
-        for encoded,version,src,dst in db.execute("""SELECT openlr,version,from_node,to_node FROM refs WHERE table_id='NTIS_Network_Links'
+        for encoded,version,src,dst,start_node,in_link_direction,direction in db.execute("""SELECT openlr,version,from_node,to_node,start_node,in_link_direction,direction FROM refs WHERE table_id='NTIS_Network_Links'
              AND openlr IS NOT NULL ORDER BY id,occurrence"""):
             if counts['pilot_links']>=limit: break
             try:
@@ -256,7 +307,8 @@ def audit(dbpath,files,limit,trim_offsets=False):
                 if not all(inside((p.lon,p.lat)) for p in pts): continue
                 counts['pilot_links']+=1
                 a,b=nodes.get((version,(src or '').lower())),nodes.get((version,(dst or '').lower()))
-                status,result,n=match(graph,pts,(loc.poffs,loc.noffs) if trim_offsets else None,(a,b) if a is not None and b is not None else None)
+                confirmed=bool(src and start_node and src.lower()==start_node.lower() and str(in_link_direction).lower()=='true' and direction)
+                status,result,n=match(graph,pts,(loc.poffs,loc.noffs) if trim_offsets else None,(a,b) if a is not None and b is not None else None,confirmed)
                 counts[status]+=1
                 visits+=n
                 if result:
@@ -264,6 +316,12 @@ def audit(dbpath,files,limit,trim_offsets=False):
                     if trim_offsets:
                         if result.get('endpoints_within_allowance') and not result.get('reverse_closer'): counts['endpoint_compatible_paths']+=1
                         if result.get('rescored_winner_changed'): counts['rescored_winner_changed']+=1
+                        counts['tier_'+result['confidence_tier']]+=1
+                        if result['equivalent_trimmed_candidates']>1: counts['links_with_equivalent_candidates']+=1
+                        if result['dnp_within_approx_bin']: counts['within_dnp_approx_bin']+=1
+                        if not result['source_direction_confirmed']: counts['source_direction_unconfirmed']+=1
+                        if result['direction_ambiguous']: counts['direction_ambiguous']+=1
+                        if result['reverse_closer']: counts['reverse_closer']+=1
                     if len(examples)<10: examples.append(dict(status=status,**result))
             except Exception as exc:
                 counts['error_'+type(exc).__name__]+=1
