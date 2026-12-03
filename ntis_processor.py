@@ -245,6 +245,7 @@ def snapshot(db,path,now=None,resolver=None):
         items.append({'network_references':resolved,'id':'ntis:'+sid+':'+rid,'country':'GB','source':'ntis',
             'type':d['type'],'severity':d['severity'],'geometry':{'type':'Point','coordinates':points[0]},
             'start':iso(d['start']),'end':iso(d['end']),'locations':d['locations'],
+            'lanes_restricted':d.get('lanes_restricted'),'lanes_operational':d.get('lanes_operational'),
             'directionVerified':False,'attribution':ATTRIBUTION,'redistribution_allowed':False})
     doc={'schema_version':1,'country':'GB','generated_at':iso(now),'expires_at':iso(now+120),
          'private':True,'incidents':items}

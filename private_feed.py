@@ -71,6 +71,61 @@ def health(directory,now):
     finally:
         db.close()
 
+DIRECTIONS={'northBound','southBound','eastBound','westBound','clockwise','anticlockwise'}
+REF_STATUS={'unresolved','link_resolved','source_direction_confirmed'}
+
+def lane_count(value):
+    if type(value) in (int,float) and math.isfinite(value) and 0<=value<=100 and int(value)==value:
+        return int(value)
+    return None
+
+def clean_coordinates(value):
+    if not isinstance(value,list) or len(value)!=2:
+        return None
+    if any(type(v) not in (int,float) or not math.isfinite(v) for v in value):
+        return None
+    if not -180<=value[0]<=180 or not -90<=value[1]<=90:
+        return None
+    return value
+
+def incident_metadata(item):
+    refs=item.get('network_references',[])
+    if not isinstance(refs,list): refs=[]
+    clean=[]
+    for ref in refs:
+        if not isinstance(ref,dict): continue
+        status=ref.get('status')
+        if status not in REF_STATUS: continue
+        entry={'status':status}
+        for key in ('model_version','link_id'):
+            value=ref.get(key)
+            if isinstance(value,str) and 0<len(value)<=128:
+                entry[key]=value
+        if status!='unresolved':
+            road=ref.get('road')
+            if isinstance(road,str) and ROAD.fullmatch(road.upper()):
+                entry['road']=road.upper()
+            direction=ref.get('direction')
+            if direction in DIRECTIONS:
+                entry['source_direction']=direction
+            for key in ('from_node','to_node'):
+                node=ref.get(key)
+                coords=clean_coordinates(node.get('coordinates')) if isinstance(node,dict) else None
+                if coords is not None: entry[key]={'coordinates':coords}
+            a,b=ref.get('start_chainage'),ref.get('end_chainage')
+            if all(type(v) in (int,float) and math.isfinite(v) for v in (a,b)) and 0<=a<=b:
+                entry['start_chainage']=a
+                entry['end_chainage']=b
+        entry['source_direction_confirmed']=bool(status=='source_direction_confirmed' and entry.get('source_direction') and entry.get('road'))
+        clean.append(entry)
+    result={'network_references':clean,
+            'reference_counts':{'total':len(clean),'source_direction_confirmed':sum(r['source_direction_confirmed'] for r in clean),
+                                'unresolved':sum(r['status']=='unresolved' for r in clean)}}
+    for key in ('lanes_restricted','lanes_operational'):
+        value=lane_count(item.get(key))
+        if value is not None: result[key]=value
+    return result
+
 def load(directory,path,road,now):
     feeds=health(directory,now)
     if path==HEALTH:
@@ -88,6 +143,7 @@ def load(directory,path,road,now):
             if item.get('country')!='GB' or item.get('redistribution_allowed') is not False: continue
             if item.get('end') and epoch(item['end'])<=now: continue
             clean={k:item[k] for k in ('id','country','source','type','severity','geometry','start','end','attribution') if k in item}
+            clean.update(incident_metadata(item))
             clean['directionVerified']=False
         elif key=='signals':
             if item.get('redistribution_allowed') is not False or not epoch(item['publication'])<=now<epoch(item['expires_at']): continue
