@@ -3,6 +3,7 @@
 Not a complete OpenLR path decoder. Never modifies NTIS production state.
 """
 import argparse
+from itertools import pairwise
 import collections
 import json
 import math
@@ -44,7 +45,7 @@ class Graph(osmium.SimpleHandler):
         forward=one!='-1'
         backward=one in ('','no','0','false') and not (one=='' and (base=='motorway' or tags.get('junction') in ('roundabout','circular')))
         backward=backward or one=='-1'
-        for i,(a,b) in enumerate(zip(w.nodes,w.nodes[1:])):
+        for i,(a,b) in enumerate(pairwise(w.nodes)):
             if not a.location.valid() or not b.location.valid():
                 continue
             p=(a.lon,a.lat); q=(b.lon,b.lat)
