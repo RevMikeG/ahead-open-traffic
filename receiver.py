@@ -85,7 +85,7 @@ def store(path, raw, now=None):
 
 def handler(path, username, password, monitor=None):
     expected = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
-    # Reserve one slot before reading any potentially large compressed body.
+    # Reserve one slot only for actually large wire or decoded bodies.
     large_slot = BoundedSemaphore(1)
     class Receiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -122,31 +122,42 @@ def handler(path, username, password, monitor=None):
             encoding = self.headers.get('Content-Encoding', '').lower().strip()
             if encoding not in ('', 'identity', 'gzip'):
                 return self.respond(415)
-            # All gzip requests may expand beyond SMALL_LIMIT. Serialize those
-            # with large identity requests, including validation and storage.
-            large = n > SMALL_LIMIT or encoding == 'gzip'
-            if large and not large_slot.acquire(blocking=False):
-                logging.info('NTIS large/compressed request deferred: declared_bytes=%d', n)
+            # Small gzip messages may run concurrently. Read a bounded decoded
+            # prefix before deciding whether to reserve the large-body slot.
+            large = n > SMALL_LIMIT
+            if large and not large_slot.acquire(timeout=10):
+                logging.warning('NTIS large slot timeout: stage=wire declared_bytes=%d', n)
                 return self.respond(503)
-            try:
-                return self.receive_payload(n, encoding)
-            finally:
-                if large:
-                    large_slot.release()
-
-        def receive_payload(self, n, encoding):
             try:
                 raw = self.rfile.read(n)
                 if len(raw) != n:
                     return self.respond(400)
                 if encoding == 'gzip':
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-                        raw = stream.read(LIMIT + 1)
-                elif encoding not in ('', 'identity'):
-                    return self.respond(415)
+                        if large:
+                            raw = stream.read(LIMIT + 1)
+                        else:
+                            prefix = stream.read(SMALL_LIMIT + 1)
+                            if len(prefix) > SMALL_LIMIT:
+                                if not large_slot.acquire(timeout=10):
+                                    logging.warning('NTIS large slot timeout: stage=decoded declared_bytes=%d', n)
+                                    return self.respond(503)
+                                large = True
+                                raw = prefix + stream.read(LIMIT + 1 - len(prefix))
+                            else:
+                                raw = prefix
                 if len(raw) > LIMIT:
                     logging.warning('NTIS oversized payload: stage=decoded declared_bytes=%d decoded_at_least=%d limit=%d', n, len(raw), LIMIT)
                     return self.respond(413)
+                return self.store_validated(raw)
+            except (ValueError, UnicodeError, ParseError, OSError, EOFError):
+                return self.respond(400)
+            finally:
+                if large:
+                    large_slot.release()
+
+        def store_validated(self, raw):
+            try:
                 kind, publication = validate(raw)
             except (ValueError, UnicodeError, ParseError, OSError, EOFError):
                 return self.respond(400)
@@ -176,7 +187,7 @@ def main():
     monitor = Monitor(directory / 'receiver.health.private.json')
     with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor)) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
-        print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large/compressed slot', flush=True)
+        print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large-body slot; small gzip concurrent', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
         monitor.start()
         try:
