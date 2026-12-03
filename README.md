@@ -1,2 +1,23 @@
-# ahead-open-traffic
-Independent open traffic incident service for Ahead
+# Ahead Open Traffic — experimental 0.1
+
+Independent public road incident collector. This prototype fetches Finland's Digitraffic v2 traffic announcements and roadworks; all other countries are candidates, not working providers. No commercial API keys required. No public HTTP server is exposed yet. DATEX II and TMC adapters are future work.
+
+## Local validation
+
+    python3 -m unittest discover -s tests -v
+    python3 collector.py --once
+
+Check `data/FI.json` and `data/FI.json.gz`. An expired snapshot must not be shown by the future app. Unknown geometry, future incidents and ended incidents are excluded. Finnish text is preserved; no invented translations, delay, severity or travel bearing. Partial provider failures keep the previous snapshot with its original 15-minute expiry. Point incidents are not yet road-matched and must not trigger navigation warnings.
+
+## Container
+
+    docker compose build
+    docker compose run --rm collector python collector.py --once --output /data
+    docker compose up -d
+    docker compose logs collector
+
+The named volume holds the country snapshots; there is deliberately no published port. Polling defaults to five minutes.
+
+## Source and licence
+
+Fintraffic / Digitraffic, CC BY 4.0, normalised by Ahead. https://www.digitraffic.fi/en/road-traffic/ and https://www.fintraffic.fi/en/fintraffic/terms-use. Retain attribution in the eventual application. Provider data licences are distinct from the software's licence, which the repository owner should select before public distribution.

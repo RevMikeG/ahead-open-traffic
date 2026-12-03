@@ -1,0 +1,122 @@
+[
+  {
+    "country": "AT",
+    "name": "Austria",
+    "status": "candidate"
+  },
+  {
+    "country": "BE",
+    "name": "Belgium",
+    "status": "candidate"
+  },
+  {
+    "country": "HR",
+    "name": "Croatia",
+    "status": "candidate"
+  },
+  {
+    "country": "CZ",
+    "name": "Czechia",
+    "status": "candidate"
+  },
+  {
+    "country": "DK",
+    "name": "Denmark",
+    "status": "candidate"
+  },
+  {
+    "country": "EE",
+    "name": "Estonia",
+    "status": "candidate"
+  },
+  {
+    "country": "FI",
+    "name": "Finland",
+    "status": "experimental"
+  },
+  {
+    "country": "FR",
+    "name": "France",
+    "status": "candidate"
+  },
+  {
+    "country": "DE",
+    "name": "Germany",
+    "status": "candidate"
+  },
+  {
+    "country": "HU",
+    "name": "Hungary",
+    "status": "candidate"
+  },
+  {
+    "country": "IS",
+    "name": "Iceland",
+    "status": "candidate"
+  },
+  {
+    "country": "IE",
+    "name": "Ireland",
+    "status": "candidate"
+  },
+  {
+    "country": "IT",
+    "name": "Italy",
+    "status": "candidate"
+  },
+  {
+    "country": "LV",
+    "name": "Latvia",
+    "status": "candidate"
+  },
+  {
+    "country": "LT",
+    "name": "Lithuania",
+    "status": "candidate"
+  },
+  {
+    "country": "LU",
+    "name": "Luxembourg",
+    "status": "candidate"
+  },
+  {
+    "country": "NL",
+    "name": "Netherlands",
+    "status": "candidate"
+  },
+  {
+    "country": "NO",
+    "name": "Norway",
+    "status": "candidate"
+  },
+  {
+    "country": "PL",
+    "name": "Poland",
+    "status": "candidate"
+  },
+  {
+    "country": "SI",
+    "name": "Slovenia",
+    "status": "candidate"
+  },
+  {
+    "country": "ES",
+    "name": "Spain",
+    "status": "candidate"
+  },
+  {
+    "country": "SE",
+    "name": "Sweden",
+    "status": "candidate"
+  },
+  {
+    "country": "CH",
+    "name": "Switzerland",
+    "status": "candidate"
+  },
+  {
+    "country": "GB",
+    "name": "United Kingdom",
+    "status": "candidate"
+  }
+]

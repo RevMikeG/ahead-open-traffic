@@ -1,0 +1,13 @@
+services:
+  collector:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - traffic-data:/data
+volumes:
+  traffic-data:
