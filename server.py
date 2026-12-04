@@ -74,7 +74,8 @@ def make_handler(cache, enable_de):
 
 class BoundedServer(ThreadingHTTPServer):
     daemon_threads = True
-    def __init__(self, *args, workers=8, backlog=5):
+    def __init__(self, *args, workers=8, backlog=5, slot_wait=0):
+        self.slot_wait = slot_wait
         self.request_queue_size = backlog
         self.slots = BoundedSemaphore(workers)
         super().__init__(*args)
@@ -83,7 +84,7 @@ class BoundedServer(ThreadingHTTPServer):
         sock.settimeout(15)
         return sock, address
     def process_request(self, request, address):
-        if not self.slots.acquire(blocking=False):
+        if not self.slots.acquire(timeout=self.slot_wait):
             logging.warning(
                 "HTTP connection rejected: worker capacity reached"
             )

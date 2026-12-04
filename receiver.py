@@ -198,7 +198,168 @@ def store(path, raw, now=None):
     finally:
         db.close()
 
-def handler(path, username, password, monitor=None):
+
+class InboxWriter:
+    """Single durable SQLite writer with bounded batching."""
+
+    def __init__(self, path):
+        import queue
+        import threading
+
+        self.path = path
+        self.queue = queue.Queue(maxsize=32)
+        self.thread = threading.Thread(
+            target=self.run,
+            name="ntis-inbox-writer",
+            daemon=True
+        )
+        self.thread.start()
+
+    def submit(self, raw):
+        import queue
+        from concurrent.futures import Future
+
+        digest = hashlib.sha256(raw).hexdigest()
+        packed = gzip.compress(
+            raw, compresslevel=3, mtime=0
+        )
+
+        future = Future()
+
+        try:
+            self.queue.put(
+                (digest, int(time.time()), packed, future),
+                timeout=2
+            )
+        except queue.Full:
+            raise OSError("Inbox writer queue full")
+
+        # Never acknowledge before the transaction commits.
+        return future.result(timeout=30)
+
+    def run(self):
+        import queue
+
+        db = None
+        last_cleanup = 0
+        pending = None
+
+        while True:
+            first = pending if pending is not None else self.queue.get()
+            pending = None
+
+            batch = [first]
+            batch_bytes = len(first[2])
+            deadline = time.monotonic() + 0.025
+
+            while len(batch) < 16:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+
+                try:
+                    item = self.queue.get(timeout=remaining)
+                except queue.Empty:
+                    break
+
+                if batch_bytes + len(item[2]) > 16 * 1024**2:
+                    pending = item
+                    break
+
+                batch.append(item)
+                batch_bytes += len(item[2])
+
+            results = []
+
+            try:
+                if db is None:
+                    db = connect(self.path)
+
+                cleanup = time.monotonic() - last_cleanup >= 60
+
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+
+                    if cleanup:
+                        db.execute(
+                            "DELETE FROM inbox WHERE received < ?",
+                            (int(time.time()) - RETENTION,)
+                        )
+
+                    size = db.execute(
+                        "SELECT total_bytes FROM inbox_stats WHERE id=1"
+                    ).fetchone()[0]
+
+                    free = shutil.disk_usage(
+                        Path(self.path).parent
+                    ).free
+
+                    for digest, received, packed, future in batch:
+
+                        duplicate = db.execute(
+                            "SELECT 1 FROM inbox WHERE digest=?",
+                            (digest,)
+                        ).fetchone()
+
+                        if duplicate:
+                            results.append(False)
+                            continue
+
+                        if free < MIN_FREE_BYTES + len(packed) + 1024**2:
+                            results.append(
+                                OSError("Minimum free disk safeguard")
+                            )
+                            continue
+
+                        if size + len(packed) > MAX_BYTES:
+                            results.append(
+                                OSError("Inbox capacity reached")
+                            )
+                            continue
+
+                        db.execute(
+                            "INSERT INTO inbox VALUES (?,?,?)",
+                            (digest, received, packed)
+                        )
+
+                        size += len(packed)
+                        free -= len(packed)
+                        results.append(True)
+
+                # The transaction has committed at this point.
+                if cleanup:
+                    last_cleanup = time.monotonic()
+
+                for item, result in zip(batch, results):
+                    future = item[3]
+
+                    if isinstance(result, Exception):
+                        future.set_exception(result)
+                    else:
+                        future.set_result(result)
+
+            except Exception as exc:
+                logging.warning(
+                    "NTIS writer transaction failed: %s",
+                    type(exc).__name__
+                )
+
+                for item in batch:
+                    if not item[3].done():
+                        item[3].set_exception(
+                            OSError("Inbox transaction failed")
+                        )
+
+                if db is not None:
+                    db.close()
+                    db = None
+
+            finally:
+                for item in batch:
+                    self.queue.task_done()
+
+def handler(path, username, password, monitor=None, writer=None):
+
     expected = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
     # Reserve one slot only for actually large wire or decoded bodies.
     large_slot = BoundedSemaphore(1)
@@ -371,8 +532,12 @@ def handler(path, username, password, monitor=None):
             if kind == 'keepalive':
                 return self.respond(200, kind)
             try:
-                stored = store(path, raw)
-            except (sqlite3.Error, OSError) as exc:
+                stored = (
+                    writer.submit(raw)
+                    if writer is not None
+                    else store(path, raw)
+                )
+            except (sqlite3.Error, OSError, TimeoutError) as exc:
                 logging.warning('NTIS storage unavailable: %s', type(exc).__name__ if isinstance(exc, sqlite3.Error) else str(exc))
                 return self.respond(503)
             return self.respond(200, kind, stored, publication, full_refresh)
@@ -398,9 +563,10 @@ def main():
     db = connect(path)
     initialise_inbox(db)
     db.close()
+    writer = InboxWriter(path)
     monitor = Monitor(directory / 'receiver.health.private.json')
-    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor),
-                       workers=32, backlog=256) as server:
+    with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor, writer),
+                       workers=32, backlog=512, slot_wait=2) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
         print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large-body slot; small gzip concurrent', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
