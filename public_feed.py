@@ -7,6 +7,9 @@ import sqlite3
 import time
 from urllib.parse import urlsplit, parse_qs
 import private_feed
+import nh_gateway
+import private_germany
+from threading import BoundedSemaphore
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
@@ -33,7 +36,8 @@ def load_snapshot(directory, country, now):
         raise ValueError('Restricted snapshot')
     return raw
 
-def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunnel=False):
+def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunnel=False, enable_de=False):
+    german_slot = BoundedSemaphore(1)
     class Feed(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -45,6 +49,61 @@ def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunne
 
         def do_GET(self):
             parsed=urlsplit(self.path)
+            if nh_gateway.handle(self, parsed, enable_uk=enable_uk,
+                                 trusted_tunnel=trusted_tunnel, credentials=credentials,
+                                 authorised=private_feed.authorised):
+                return
+
+            if parsed.path == '/v1/countries/DE.json':
+                if not enable_de:
+                    return self.send_error(404)
+
+                if not trusted_tunnel and not private_feed.authorised(self.headers, credentials):
+                    return self.send_error(403)
+
+                try:
+                    params = parse_qs(
+                        parsed.query,
+                        strict_parsing=True,
+                        max_num_fields=1
+                    )
+                    if set(params) != {'road'} or len(params['road']) != 1:
+                        raise ValueError('One motorway required')
+
+                    road = params['road'][0]
+
+                    if not private_germany.ROAD.fullmatch(road):
+                        raise ValueError('Invalid motorway')
+
+                except ValueError:
+                    return self.send_error(400, 'Invalid motorway')
+
+                if not german_slot.acquire(blocking=False):
+                    self.send_response(503)
+                    self.send_header('Retry-After', '60')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+
+                try:
+                    doc = private_germany.load(road)
+                    raw = json.dumps(
+                        doc,
+                        allow_nan=False,
+                        separators=(',', ':')
+                    ).encode()
+
+                    if len(raw) > LIMIT:
+                        raise ValueError('Response too large')
+
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    return self.send_error(503, 'German snapshot unavailable')
+
+                finally:
+                    german_slot.release()
+
+                return self.reply(raw)
+
             if parsed.path in private_feed.ROUTES or parsed.path==private_feed.HEALTH:
                 if not enable_uk:
                     return self.send_error(404)
@@ -103,6 +162,11 @@ def main():
     p.add_argument('--country', choices=COUNTRIES, action='append', required=True)
     p.add_argument('--enable-private-uk',action='store_true',help='Owner-only evaluation; verify subscriber terms first')
     p.add_argument('--trusted-access-tunnel',action='store_true',help='Trust local cloudflared JWT validation; all external routes must enforce the owner Access policy')
+    p.add_argument(
+        '--enable-private-de',
+        action='store_true',
+        help='Owner-only German motorway evaluation'
+    )
     args = p.parse_args()
     cid=os.environ.get('AHEAD_ACCESS_ID','')
     secret=os.environ.get('AHEAD_ACCESS_PASSWORD','')
@@ -110,7 +174,10 @@ def main():
     credentials=(cid,secret) if cid and secret else None
     if args.trusted_access_tunnel and credentials: p.error('Select one authentication mode')
     if args.enable_private_uk and not (credentials or args.trusted_access_tunnel): p.error('Private UK requires authentication configuration')
-    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk,args.trusted_access_tunnel)) as http:
+    if args.enable_private_de and not (credentials or args.trusted_access_tunnel):
+        p.error('Private Germany requires authentication configuration')
+
+    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk,args.trusted_access_tunnel,args.enable_private_de)) as http:
         http.serve_forever()
 
 if __name__ == '__main__':

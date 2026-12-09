@@ -1,0 +1,20 @@
+[Unit]
+Description=Ahead National Highways private development collector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mike
+WorkingDirectory=/home/mike/sailfish-dev/ahead-open-traffic
+ExecStart=/usr/bin/python3 -u /home/mike/sailfish-dev/ahead-open-traffic/nh_worker.py
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/mike/sailfish-dev/ahead-open-traffic/data/nh-api/persistent
+
+[Install]
+WantedBy=multi-user.target
