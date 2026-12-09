@@ -123,6 +123,36 @@ def main():
                 del jobs[k]; due[k]=time.time()+(LIVE[name] if delta else JOBS[name][2])
         except Exception as exc:
             jobs.pop(k,None); code=getattr(exc,'code',None); reason=type(exc).__name__+(f' HTTP {code}' if isinstance(code,int) else '')
+            safe_errors = {
+                'Conflicting duplicate',
+                'Conflicting duplicate record',
+                'Empty key',
+                'Missing publication',
+                'Missing publication time',
+                'No baseline or regressed delta',
+                'No pages',
+                'No pages received',
+                'No shadow baseline',
+                'Non-real or restricted VMS publication',
+                'Pagination cycle',
+                'Pagination limit exceeded',
+                'Publication regressed',
+                'Redirect refused',
+                'Regressed full publication',
+                'Response too large',
+                'Restricted group',
+                'Restricted or test group',
+                'Snapshot age',
+                'Snapshot too old at completion',
+                'Stale or invalid publication timestamp',
+                'Unexpected pagination destination',
+            }
+
+            detail = str(exc)
+
+            if isinstance(exc, ValueError) and detail in safe_errors:
+                reason += ': ' + detail
+
             logging.warning('%s %s failed: %s',name,'shadow' if delta else 'full',reason)
             with db:
                 if delta: db.execute('UPDATE shadow_meta SET last_error=? WHERE dataset=?',(reason,name))
