@@ -7,6 +7,7 @@ import hmac
 import io
 import os
 import sqlite3
+import ntis_queue
 import shutil
 import logging
 import time
@@ -23,9 +24,10 @@ from server import BoundedServer
 
 SMALL_LIMIT = 8 * 1024 * 1024
 LIMIT = 64 * 1024 * 1024
-MAX_BYTES = 10 * 1024**3
+DECODED_LIMIT = 256 * 1024 * 1024
+MAX_BYTES = 50 * 1024**3
 MIN_FREE_BYTES = 30 * 1024**3
-RETENTION = 7 * 86400
+RETENTION = 2 * 86400
 PATH = '/ingest/national-highways'
 SOAP = {'http://schemas.xmlsoap.org/soap/envelope/', 'http://www.w3.org/2003/05/soap-envelope'}
 
@@ -95,6 +97,7 @@ def connect(path):
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA synchronous=FULL')
     db.execute('CREATE TABLE IF NOT EXISTS inbox (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, payload BLOB NOT NULL)')
+    ntis_queue.initialise(db)
     return db
 
 
@@ -149,7 +152,7 @@ def initialise_inbox(db):
         ''')
 
 
-def store(path, raw, now=None):
+def store(path, raw, now=None, *, kind=None, publication=None, full_refresh=False):
     now = int(time.time()) if now is None else now
     started = time.monotonic()
     digest = hashlib.sha256(raw).hexdigest()
@@ -161,8 +164,9 @@ def store(path, raw, now=None):
         with db:
             db.execute('BEGIN IMMEDIATE')
             locked = time.monotonic()
-            db.execute('DELETE FROM inbox WHERE received < ?', (now - RETENTION,))
+            db.execute(ntis_queue.RETENTION_SQL, (now - RETENTION,))
             if db.execute('SELECT 1 FROM inbox WHERE digest=?', (digest,)).fetchone():
+                ntis_queue.classify(db, digest, kind, publication, full_refresh)
                 return False
             stats = db.execute(
                 "SELECT 1 FROM sqlite_master "
@@ -181,6 +185,7 @@ def store(path, raw, now=None):
             if size + len(packed) > MAX_BYTES:
                 raise OSError('Inbox capacity reached')
             db.execute('INSERT INTO inbox VALUES (?,?,?)', (digest, now, packed))
+            ntis_queue.classify(db, digest, kind, publication, full_refresh)
         finished = time.monotonic()
         if finished - started > 0.5:
             logging.info(
@@ -215,7 +220,7 @@ class InboxWriter:
         )
         self.thread.start()
 
-    def submit(self, raw):
+    def submit(self, raw, kind=None, publication=None, full_refresh=False):
         import queue
         from concurrent.futures import Future
 
@@ -228,7 +233,7 @@ class InboxWriter:
 
         try:
             self.queue.put(
-                (digest, int(time.time()), packed, future),
+                (digest, int(time.time()), packed, future, kind, publication, full_refresh),
                 timeout=2
             )
         except queue.Full:
@@ -282,7 +287,7 @@ class InboxWriter:
 
                     if cleanup:
                         db.execute(
-                            "DELETE FROM inbox WHERE received < ?",
+                            ntis_queue.RETENTION_SQL,
                             (int(time.time()) - RETENTION,)
                         )
 
@@ -294,7 +299,7 @@ class InboxWriter:
                         Path(self.path).parent
                     ).free
 
-                    for digest, received, packed, future in batch:
+                    for digest, received, packed, future, kind, publication, full_refresh in batch:
 
                         duplicate = db.execute(
                             "SELECT 1 FROM inbox WHERE digest=?",
@@ -302,6 +307,7 @@ class InboxWriter:
                         ).fetchone()
 
                         if duplicate:
+                            ntis_queue.classify(db, digest, kind, publication, full_refresh)
                             results.append(False)
                             continue
 
@@ -322,6 +328,7 @@ class InboxWriter:
                             (digest, received, packed)
                         )
 
+                        ntis_queue.classify(db, digest, kind, publication, full_refresh)
                         size += len(packed)
                         free -= len(packed)
                         results.append(True)
@@ -488,20 +495,20 @@ def handler(path, username, password, monitor=None, writer=None):
                 if encoding == 'gzip':
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                         if large:
-                            raw = stream.read(LIMIT + 1)
+                            raw = stream.read(DECODED_LIMIT + 1)
                         else:
                             prefix = stream.read(SMALL_LIMIT + 1)
                             if len(prefix) > SMALL_LIMIT:
                                 reserve()
-                                raw = prefix + stream.read(LIMIT + 1 - len(prefix))
+                                raw = prefix + stream.read(DECODED_LIMIT + 1 - len(prefix))
                             else:
                                 raw = prefix
-                if len(raw) > LIMIT:
+                if len(raw) > DECODED_LIMIT:
                     raise Oversize('decoded')
                 self.body_received = time.monotonic()
                 return self.store_validated(raw)
             except Oversize as exc:
-                logging.warning('NTIS oversized payload: stage=%s limit=%d', str(exc), LIMIT)
+                logging.warning('NTIS oversized payload: stage=%s limit=%d', str(exc), DECODED_LIMIT if str(exc) == 'decoded' else LIMIT)
                 return self.respond(413)
             except Busy:
                 logging.warning('NTIS large slot timeout')
@@ -533,9 +540,9 @@ def handler(path, username, password, monitor=None, writer=None):
                 return self.respond(200, kind)
             try:
                 stored = (
-                    writer.submit(raw)
+                    writer.submit(raw, kind, publication, full_refresh)
                     if writer is not None
-                    else store(path, raw)
+                    else store(path, raw, kind=kind, publication=publication, full_refresh=full_refresh)
                 )
             except (sqlite3.Error, OSError, TimeoutError) as exc:
                 logging.warning('NTIS storage unavailable: %s', type(exc).__name__ if isinstance(exc, sqlite3.Error) else str(exc))
@@ -568,7 +575,7 @@ def main():
     with BoundedServer(('127.0.0.1', args.port), handler(path, username, password, monitor, writer),
                        workers=32, backlog=512, slot_wait=2) as server:
         print(f'NTIS storage: {MAX_BYTES / 1024**3:g} GiB payload cap, {RETENTION / 86400:g} days retention, {MIN_FREE_BYTES / 1024**3:g} GiB minimum free disk', flush=True)
-        print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire and decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large-body slot; small gzip concurrent', flush=True)
+        print(f'NTIS request limits: {LIMIT // 1024**2} MiB wire, {DECODED_LIMIT // 1024**2} MiB decoded; {SMALL_LIMIT // 1024**2} MiB small identity threshold; one large-body slot; small gzip concurrent', flush=True)
         print(f'NTIS receiver listening on 127.0.0.1:{args.port}{PATH}', flush=True)
         monitor.start()
         try:

@@ -8,6 +8,7 @@ import json
 import math
 import re
 import sqlite3
+import ntis_queue
 from datetime import datetime, timezone
 
 MAX_BYTES=64*1024*1024
@@ -67,6 +68,7 @@ def health(directory,now):
         latest=db.execute('SELECT MAX(measured) FROM fused_measurements WHERE profile=0 AND reading IS NOT NULL').fetchone()[0]
         feeds['fused']={'latest_measurement':latest,'fresh':latest is not None and 0<=now-latest<=MAX_AGE,
                         'max_age_seconds':MAX_AGE}
+        ntis_queue.gate_health(directory,feeds,now)
         return feeds
     finally:
         db.close()
@@ -156,6 +158,10 @@ def load(directory,path,road,now):
     feed={'incidents':'events','signals':'signals','links':'fused'}[key]
     if not feeds[feed]['fresh']: raise ValueError('Feed stale')
     d=read_doc(directory/filename,now)
+    if (directory/'ntis-queue.enabled').exists() and feed in ('events','signals'):
+        receipt=epoch(d.get('queue_source_receipt'))
+        if not 0<=now-receipt<=feeds[feed]['max_age_seconds']:
+            raise ValueError('Snapshot source receipt stale')
     items=d[key]
     if not isinstance(items,list): raise ValueError('Invalid items')
     result=[]

@@ -1,6 +1,7 @@
 """Private VMS last-observed state with conservative freshness and direction gates."""
 import gzip
 import sqlite3
+from ntis_batch import run_batch
 import json
 import math
 import os
@@ -99,34 +100,32 @@ def catchup(db,inbox,batch=200):
     db.executescript(SCHEMA)
     db.execute('ATTACH DATABASE ? AS vms_raw',(inbox.resolve().as_uri()+'?mode=ro',))
     try:
-        rows=db.execute("""SELECT i.digest,i.received FROM vms_raw.inbox i
-           JOIN processed_payloads p ON p.digest=i.digest
-           WHERE p.kind='VmsPublication' AND NOT EXISTS
+        rows=db.execute("""SELECT i.digest,i.received FROM vms_raw.inbox i INDEXED BY idx_ntis_received_digest
+           CROSS JOIN processed_payloads p
+           WHERE p.digest=i.digest
+           AND p.kind='VmsPublication' AND NOT EXISTS
            (SELECT 1 FROM vms_processed v WHERE v.digest=i.digest)
            ORDER BY i.received,i.digest LIMIT ?""",(batch,)).fetchall()
     finally:
         db.execute('DETACH DATABASE vms_raw')
-    errors=0
-    for digest,received in rows:
-        # Fetch one compressed body, closing the read-only connection before
-        # parsing/writing. Retention may have removed a queued digest.
-        with __import__('contextlib').closing(sqlite3.connect(inbox.resolve().as_uri()+'?mode=ro',uri=True,timeout=15)) as source:
-            row=source.execute('SELECT payload FROM inbox WHERE digest=?',(digest,)).fetchone()
-        if row is None:
-            continue
-        packed=row[0]
-        del row
-        try:
-            with db:
-                process(db,gzip.decompress(packed),received)
-                db.execute('INSERT INTO vms_processed VALUES (?,NULL)',(digest,))
-        except (ValueError,TypeError,OverflowError,OSError,EOFError,ParseError) as exc:
-            with db:
-                db.execute('INSERT INTO vms_processed VALUES (?,?)',(digest,type(exc).__name__))
-            errors+=1
-        finally:
-            del packed
-    return len(rows),errors
+
+    def process_one(db, digest, received, raw):
+        process(db, raw, received)
+        db.execute(
+            "INSERT INTO vms_processed VALUES (?,NULL)",
+            (digest,)
+        )
+
+    def record_error(db, digest, reason):
+        db.execute(
+            "INSERT INTO vms_processed VALUES (?,?)",
+            (digest, reason)
+        )
+
+    return run_batch(
+        db, inbox, rows, process_one, record_error
+    )
+
 
 def classify(data):
     """Interpret the last observed state, not an assertion of current legal limits."""

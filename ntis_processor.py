@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import sqlite3
+from ntis_batch import run_batch
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,34 +190,24 @@ def catchup(db,inbox,batch=200):
             ORDER BY i.received,i.digest LIMIT ?""",(batch,)).fetchall()
     finally:
         db.execute('DETACH DATABASE raw')
-    errors=0
-    for digest,received in rows:
-        # Fetch one compressed body, closing the read-only connection before
-        # parsing/writing. Retention may have removed a queued digest.
-        with __import__('contextlib').closing(sqlite3.connect(inbox.resolve().as_uri()+'?mode=ro',uri=True,timeout=15)) as source:
-            row=source.execute('SELECT payload FROM inbox WHERE digest=?',(digest,)).fetchone()
-        if row is None:
-            continue
-        packed=row[0]
-        del row
-        try:
-            with db:
-                kind=process(db,digest,received,gzip.decompress(packed))
-                db.execute('INSERT INTO processed_payloads VALUES (?,?,?)',(digest,received,kind))
-        except (ValueError,TypeError,OverflowError,OSError,EOFError) as exc:
-            with db:
-                db.execute('INSERT OR IGNORE INTO processing_errors VALUES (?,?)',(digest,type(exc).__name__))
-            errors+=1
-        except Exception as exc:
-            from xml.etree.ElementTree import ParseError
-            if not isinstance(exc,ParseError):
-                raise
-            with db:
-                db.execute('INSERT OR IGNORE INTO processing_errors VALUES (?,?)',(digest,'ParseError'))
-            errors+=1
-        finally:
-            del packed
-    return len(rows),errors
+
+    def process_one(db, digest, received, raw):
+        kind = process(db, digest, received, raw)
+        db.execute(
+            "INSERT INTO processed_payloads VALUES (?,?,?)",
+            (digest, received, kind)
+        )
+
+    def record_error(db, digest, reason):
+        db.execute(
+            "INSERT OR IGNORE INTO processing_errors VALUES (?,?)",
+            (digest, reason)
+        )
+
+    return run_batch(
+        db, inbox, rows, process_one, record_error
+    )
+
 
 def active(data,now):
     if data['unsupported_schedule'] or data['validity_status']=='suspended':
@@ -277,8 +268,7 @@ def main():
             vc,ve=ntis_vms.catchup(db,args.data/'inbox.sqlite3')
             n=snapshot(db,args.data/'GB.private.json',resolver=resolver)
             vs=ntis_vms.snapshot(db,args.data/'GB.signals.private.json',resolver)
-            fc,fe=ntis_fused.catchup(db,args.data/'inbox.sqlite3')
-            fs=ntis_fused.snapshot(db,args.data/'GB.fused.private.json',resolver)
+            fc,fe,fs=0,0,0
             if fc:
                 logging.info('NTIS fused processed %d payloads, %d errors, %d fresh directional links',fc,fe,fs)
             if vc:
