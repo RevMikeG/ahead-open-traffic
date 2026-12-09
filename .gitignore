@@ -2,3 +2,35 @@ __pycache__/
 *.pyc
 data/
 .env
+
+# Local backups
+backups/
+*.pre-*
+*.before-*
+*.backup-*
+*.bak
+
+# Downloaded reference models and deployment archives
+*.tar.gz
+*.tgz
+*.zip
+
+# Local databases and runtime files
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.lock
+
+# Local credentials and configuration
+.env.*
+!.env.example
+*.key
+*.token
+*.secret
+credentials/
+secrets/
