@@ -28,3 +28,47 @@ class ResolveTests(unittest.TestCase):
             self.assertEqual(r.resolve(loc)['status'],'link_resolved')
             loc['reference']['version']='149.255'
             self.assertEqual(r.resolve(loc)['status'],'unresolved')
+
+    def test_duplicate_links_require_unique_explicit_orientation(self):
+        with tempfile.TemporaryDirectory() as d:
+            db=sqlite3.connect(Path(d)/'150.255.sqlite3')
+            db.executescript("""CREATE TABLE metadata(key,value);
+            INSERT INTO metadata VALUES ('version','150.255');
+            CREATE TABLE refs(version,table_id,id,name,lat,lon,road,direction,from_node,to_node,
+              start_node,in_link_direction,openlr,link_id,link_version,referent_node,chainage);""")
+            north=('150.255','NTIS_Network_Links','link','A1 northbound',None,None,'A1','northBound',
+                   'a','b','a','true','north','','','',None)
+            south=('150.255','NTIS_Network_Links','link','A1 southbound',None,None,'A1','southBound',
+                   'b','a','b','false','south','','','',None)
+            db.executemany('INSERT INTO refs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[north,south])
+            db.commit()
+            db.close()
+            r=ReferenceResolver(d)
+            try:
+                loc={'reference':{'version':'150.255','id':'link'},
+                     'start_node':{'version':'150.255','id':'a'}}
+                self.assertIsNone(r.lookup('150.255','NTIS_Network_Links','link'))
+                result=r.resolve(loc)
+                self.assertEqual(result['status'],'source_direction_confirmed')
+                self.assertEqual(result['direction'],'northBound')
+                loc['start_node']['id']='b'
+                self.assertEqual(r.resolve(loc)['status'],'unresolved')
+                loc['start_node']['id']='a'
+                loc['start_node']['version']='149.254'
+                self.assertEqual(r.resolve(loc)['status'],'unresolved')
+                loc.pop('start_node')
+                self.assertEqual(r.resolve(loc)['status'],'unresolved')
+            finally:
+                r.close()
+            db=sqlite3.connect(Path(d)/'150.255.sqlite3')
+            conflicting=list(north)
+            conflicting[12]='different-openlr'
+            db.execute('INSERT INTO refs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',conflicting)
+            db.commit()
+            db.close()
+            r=ReferenceResolver(d)
+            try:
+                loc['start_node']={'version':'150.255','id':'a'}
+                self.assertEqual(r.resolve(loc)['status'],'unresolved')
+            finally:
+                r.close()
