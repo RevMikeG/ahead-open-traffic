@@ -4,7 +4,9 @@ from collections import namedtuple
 import tempfile
 from pathlib import Path
 import sqlite3
-from receiver import validate, store, handler
+import hashlib
+from contextlib import closing
+from receiver import validate, store, handler, RETENTION
 import gzip
 import base64
 import http.client
@@ -27,7 +29,7 @@ class ReceiverTests(unittest.TestCase):
             self.disk.return_value = self.usage(100*1024**3, 80*1024**3, 20*1024**3)
             with self.assertRaisesRegex(OSError, 'Minimum free disk'):
                 store(path, XML)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM inbox').fetchone()[0], 0)
 
     def test_capacity_preserves_existing_payload(self):
@@ -38,7 +40,7 @@ class ReceiverTests(unittest.TestCase):
                 self.assertFalse(store(path, XML))
                 with self.assertRaisesRegex(OSError, 'Inbox capacity'):
                     store(path, XML + b' ')
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM inbox').fetchone()[0], 1)
 
     def test_soap(self):
@@ -57,19 +59,36 @@ class ReceiverTests(unittest.TestCase):
             path = Path(d)/'inbox.sqlite3'
             self.assertTrue(store(path, XML, now=100))
             self.assertFalse(store(path, XML, now=101))
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM inbox').fetchone()[0],1)
 
     def test_retention(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)/'inbox.sqlite3'
-            store(path, XML, now=100)
-            self.assertTrue(store(path, XML, now=100+8*86400))
+            self.assertTrue(store(path, XML, now=100))
+            self.assertTrue(store(path, XML+b' ', now=100))
+            self.assertTrue(store(path, XML+b'  ', now=100))
+            # Retention must not discard pending or failed work.
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE ntis_work SET status='done' WHERE digest=?",
+                           (hashlib.sha256(XML).hexdigest(),))
+                db.execute("UPDATE ntis_work SET status='error' WHERE digest=?",
+                           (hashlib.sha256(XML+b'  ').hexdigest(),))
+            self.assertTrue(store(path, XML, now=100+RETENTION+1))
+            self.assertFalse(store(path, XML+b' ', now=100+RETENTION+1))
+            self.assertFalse(store(path, XML+b'  ', now=100+RETENTION+1))
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(dict(db.execute(
+                    'SELECT status,COUNT(*) FROM ntis_work GROUP BY status'
+                )), {'pending': 2, 'error': 1})
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM inbox').fetchone()[0], 3)
+                self.assertEqual(db.execute('SELECT received FROM inbox WHERE digest=?',
+                    (hashlib.sha256(XML).hexdigest(),)).fetchone()[0], 100+RETENTION+1)
 
     def test_wire_and_decoded_limits(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'inbox.sqlite3'
-            with patch('receiver.LIMIT', 512), patch('receiver.SMALL_LIMIT', 128):
+            with patch('receiver.LIMIT', 512), patch('receiver.DECODED_LIMIT', 512), patch('receiver.SMALL_LIMIT', 128):
                 with BoundedServer(('127.0.0.1',0),handler(path,'test','secret')) as server:
                     worker=Thread(target=server.serve_forever,daemon=True)
                     worker.start()
@@ -136,7 +155,7 @@ class ReceiverTests(unittest.TestCase):
                         self.assertEqual(post(event)[0],413)
                     self.assertEqual(monitor.snapshot()['feeds']['keepalive']['accepted'],1)
                     self.assertEqual(monitor.snapshot()['feeds']['SituationPublication']['full_refresh'],2)
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db:
                         self.assertEqual(db.execute('SELECT count(*) FROM inbox').fetchone()[0],1)
                 finally:
                     server.shutdown()
