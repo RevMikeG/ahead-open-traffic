@@ -1,5 +1,7 @@
 """Read-only country snapshots; never serves the filesystem or private inbox."""
 import argparse
+import http.client
+import math
 import gzip
 import json
 import os
@@ -53,6 +55,44 @@ def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunne
                                  trusted_tunnel=trusted_tunnel, credentials=credentials,
                                  authorised=private_feed.authorised):
                 return
+
+            if parsed.path == '/v1/countries/GB.streetmanager.json':
+                # Reuse the existing owner-only UK authentication boundary.
+                if not enable_uk:
+                    return self.send_error(404)
+                if not ((trusted_tunnel and os.environ.get('AHEAD_NH_OWNER_ACCESS_VERIFIED')=='1') or
+                        (not trusted_tunnel and credentials and private_feed.authorised(self.headers, credentials))):
+                    return self.send_error(403)
+                try:
+                    if parsed.scheme or parsed.netloc or parsed.fragment or len(parsed.query)>256:
+                        raise ValueError('Invalid query')
+                    params=parse_qs(parsed.query,strict_parsing=True,max_num_fields=1)
+                    if set(params)!={'bbox'} or len(params['bbox'])!=1:
+                        raise ValueError('Bounding box required')
+                    w,s,e,n=map(float,params['bbox'][0].split(','))
+                    if not all(map(math.isfinite,(w,s,e,n))) or not (
+                        -180<=w<e<=180 and -90<=s<n<=90 and e-w<=2 and n-s<=2):
+                        raise ValueError('Invalid bounding box')
+                except (ValueError, OverflowError):
+                    return self.send_error(400,'Invalid bounding box')
+                conn=http.client.HTTPConnection('127.0.0.1',8770,timeout=10)
+                try:
+                    box=','.join(format(v,'.8f') for v in (w,s,e,n))
+                    conn.request('GET','/v1/roadworks?bbox='+box+'&limit=2000')
+                    response=conn.getresponse()
+                    if response.status!=200 or response.getheader('Content-Encoding') not in (None,'identity'):
+                        raise ValueError('Upstream unavailable')
+                    raw=response.read(LIMIT+1)
+                    if len(raw)>LIMIT:
+                        raise ValueError('Oversized response')
+                    doc=json.loads(raw)
+                    if doc.get('source')!='street_manager' or doc.get('navigation_eligible') is not False:
+                        raise ValueError('Unexpected response')
+                except (OSError,http.client.HTTPException,ValueError,TypeError,AttributeError):
+                    return self.send_error(503,'Street Manager unavailable')
+                finally:
+                    conn.close()
+                return self.reply(raw)
 
             if parsed.path == '/v1/countries/DE.json':
                 if not enable_de:
