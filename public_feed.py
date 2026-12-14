@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit, parse_qs
 import private_feed
 import nh_gateway
+import transport_gateway
 import private_germany
 from threading import BoundedSemaphore
 from datetime import datetime, timezone
@@ -38,7 +39,7 @@ def load_snapshot(directory, country, now):
         raise ValueError('Restricted snapshot')
     return raw
 
-def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunnel=False, enable_de=False):
+def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunnel=False, enable_de=False, enable_transport=False):
     german_slot = BoundedSemaphore(1)
     class Feed(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -51,6 +52,10 @@ def handler(directory, enabled, credentials=None, enable_uk=False, trusted_tunne
 
         def do_GET(self):
             parsed=urlsplit(self.path)
+            if transport_gateway.handle(self, parsed, enabled=enable_transport,
+                                        trusted_tunnel=trusted_tunnel, credentials=credentials,
+                                        authorised=private_feed.authorised):
+                return
             if nh_gateway.handle(self, parsed, enable_uk=enable_uk,
                                  trusted_tunnel=trusted_tunnel, credentials=credentials,
                                  authorised=private_feed.authorised):
@@ -207,6 +212,8 @@ def main():
         action='store_true',
         help='Owner-only German motorway evaluation'
     )
+    p.add_argument('--enable-private-transport', action='store_true',
+                   help='Enable owner-only transport capability discovery')
     args = p.parse_args()
     cid=os.environ.get('AHEAD_ACCESS_ID','')
     secret=os.environ.get('AHEAD_ACCESS_PASSWORD','')
@@ -217,7 +224,12 @@ def main():
     if args.enable_private_de and not (credentials or args.trusted_access_tunnel):
         p.error('Private Germany requires authentication configuration')
 
-    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk,args.trusted_access_tunnel,args.enable_private_de)) as http:
+    if args.enable_private_transport and not (credentials or args.trusted_access_tunnel):
+        p.error('Private transport requires authentication configuration')
+    if args.enable_private_transport and args.trusted_access_tunnel and os.environ.get('AHEAD_TRANSPORT_OWNER_ACCESS_VERIFIED') != '1':
+        p.error('Verify the owner-only Access policy covers /v1/transport/ before enabling transport')
+
+    with BoundedServer(('127.0.0.1',args.port),handler(Path(args.data),args.country,credentials,args.enable_private_uk,args.trusted_access_tunnel,args.enable_private_de,args.enable_private_transport)) as http:
         http.serve_forever()
 
 if __name__ == '__main__':
