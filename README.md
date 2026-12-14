@@ -342,7 +342,13 @@ Clients must distinguish a fresh empty result from an unavailable or expired fee
 * National Highways: Powered by National Highways’ Transport Data Feeds. Subscriber conditions govern use and redistribution.
 * Street Manager: applicable Department for Transport access and data terms; verify your own subscription permissions.
 
-Retain source attribution and licence metadata in downstream clients. The upstream data licences are distinct from the software licence. No LICENSE file was present when this documentation was prepared; do not assume permission to redistribute or modify the software merely because the repository is public.
+Retain source attribution and licence metadata in downstream clients. The upstream data licences are distinct from the software licence.
+
+Copyright © 2026 Mike Green.
+
+Ahead Open Traffic is licensed under the [GNU Affero General Public License, version 3 only (AGPL-3.0-only)](LICENSE). You may use, modify and redistribute the software subject to the licence. If you modify the software and allow users to interact with it remotely over a network, section 13 requires that you prominently offer those users access to the corresponding source of your modified version, at no charge.
+
+The software licence does not grant access to or redistribution rights for third-party traffic data, provider credentials or restricted feeds. The corresponding source for this repository is available at https://github.com/RevMikeG/ahead-open-traffic.
 
 ## Development and contributions
 
